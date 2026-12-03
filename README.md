@@ -1,59 +1,119 @@
-# MultipassRelayStation
+# Multipass Relay Station
 
-Relay-only bridge station firmware for the LilyGO T-LoRa Dual
-(ESP32-PICO-D4, dual LR1121): merges the Meshtastic **LongFast**
-(906.875 MHz) and **LongTurbo** (908.750 MHz) public channels into one
-logical mesh.
+**A dual-radio Meshtastic preset bridge for the LilyGO T-LoRa Dual.**
+One station, two LoRa radios, two channels — merged into a single
+logical mesh. By default it bridges the **LongFast** public channel
+(906.875 MHz, Canada) and the **LongTurbo** public channel
+(908.750 MHz, US), but each radio can run any of the 16 Meshtastic
+modem presets.
 
-- Radio 1 listens/repeats/bridges on one preset, Radio 2 on the other.
-- Packet-level forwarding only: the bridge never decrypts. Both public
-  channels share the default PSK, so a forwarded packet only needs its
-  1-byte channel hash rewritten (see SPEC.md §2 for the verified
-  protocol facts).
-- First-sighting rule: first sight of a (from, id) pair → transmit once
-  on each side (hop_limit −1, cross-side first); every later sighting →
-  drop. That one rule is the repeater, the bridge, and the loop
-  prevention.
-- v1 telemetry: WiFi web dashboard + serial stats. The Meshtastic app
-  does not connect to this firmware (standalone RadioLib build, not a
-  Meshtastic fork).
+![Multipass Relay Station dashboard — unlocking the settings](docs/images/demo.gif)
 
-**Status (2026-12-02):** Stages A–E complete and hardware-verified.
-Current firmware is **rev 0.6.0** in `stage-e-settings/` — the full
-bridge plus a WiFi dashboard with a decoded-traffic terminal
-(clickable GPS coordinates), per-radio preset / TX-power / RX-boost
-settings behind a 4-digit code, a live forwarding on/off switch,
-web messaging (the station sends broadcast texts as itself), and
-nodeinfo identity beacons. See `SPEC.md` §11 for the stage-by-stage
-build log and each stage folder's README for its own notes.
+## How it works
 
-## Home Assistant connectivity & MQTT (planned)
+- **Packet-level forwarding.** The bridge never decrypts to forward.
+  Both default channels share Meshtastic's published default PSK, so
+  a forwarded packet only needs its 1-byte channel hash (header
+  offset 13) rewritten — everything else passes through untouched.
+- **One rule does it all.** First sighting of a (from, id) pair →
+  transmit once on *each* side (cross-side bridge first, then
+  same-side repeat, hop_limit − 1). Every later sighting → drop.
+  That single rule, backed by a 256-entry seen-table with a 5-minute
+  expiry, is the repeater, the bridge, and the loop prevention.
+- **Good citizen.** Per-side TX duty cap, per-direction bridge rate
+  limit, listen-before-talk deferral, and repeat suppression (if
+  another node repeats first, the queued repeat is cancelled;
+  bridges are never cancelled).
+- **Standalone firmware.** Written directly on RadioLib — not a
+  Meshtastic fork (Meshtastic is single-radio). It speaks just
+  enough of the protocol to relay, decode for display, and
+  originate its own packets.
 
-Next on the roadmap (SPEC.md §8): the station will publish its
-health and traffic stats — per-side counters, noise floor, channel
-utilisation, forwarding state, uptime — to **Home Assistant via
-MQTT**, so the bridge shows up on the home dashboard like any other
-sensor. A companion **silence alert** (HA-side automation watching
-for missing reports) will flag it if the station ever stops
-reporting, so a dead bridge doesn't go unnoticed on the mesh.
+## The dashboard
 
-## Building
+The station serves a live web dashboard on the LAN (stats are open;
+controls sit behind a 4-digit code):
 
-Each stage folder is a self-contained PlatformIO project
-(pioarduino 55.03.312, RadioLib 7.8.1, Adafruit NeoPixel). The
-vendored `lib/` copies used for the offline builds aren't in this
-repo — a fresh clone resolves RadioLib via `lib_deps`; pin 7.8.1
-for an exact match with the shipped builds. Release bins are
-attached to GitHub Releases rather than committed.
+- **Per-radio cards** — received / transmitted / bridged / new /
+  duplicate counters, noise floor, channel utilisation, last packet
+  detail (RSSI / SNR / hop).
+- **Live Traffic terminal** — a retro green terminal decoding
+  channel traffic in real time: texts, positions, and nodeinfo,
+  with sender names learned from the mesh and Manitoba-time stamps.
+  GPS coordinates render as links that open Google Maps. An
+  optional two-tone chime sounds on incoming messages.
+- **Messaging** — send broadcast texts *as the station* on Radio 1,
+  Radio 2, or both.
+- **Identity** — the station announces itself (nodeinfo) on both
+  channels ~20 s after boot and hourly, under a name you choose.
+- **Settings (code-protected)** — per-radio preset dropdowns (all
+  16 Meshtastic presets, with frequency / BW / SF / CR and channel
+  hash shown), TX-power "gain knobs" (−9 to +22 dBm), RX boosted
+  gain toggles, a live Forwarding ON/OFF switch, and the station
+  name fields. Saved to NVS; radio changes apply on reboot.
 
-See `SPEC.md` for the full design.
+![Live traffic — a two-way conversation across the bridge](docs/images/dashboard-traffic.png)
+
+*The station introduces itself, takes a "Hello Mesh" out on both
+channels, and the replies come back across the bridge.*
+
+![Settings unlocked — presets, gain knobs, and the forwarding switch](docs/images/settings.png)
+
+## Hardware notes
+
+- **Board:** LilyGO T-LoRa Dual — ESP32-PICO-D4 with **two Semtech
+  LR1121** radios on one SPI bus, an AT2401 FEM per radio, and a
+  WS2812 status LED (blink count = radio, green = RX, red = TX).
+- **High-power PA only.** The board's antenna path is wired to the
+  LR1121's HP PA; the LP PA is unrouted. Firmware must force the
+  high-power PA (> 14 dBm) — this build always does.
+- **LDO, not DC-DC.** The board is LDO-designed; DC-DC regulator
+  mode wedges the radios. Firmware forces LDO mode.
+- **Power matters.** High-power TX pulls hard bursts — use a solid
+  5 V supply with short leads. Thin USB leads caused brownouts and
+  SPI timeouts during development.
+- **Flashing** is over the 4-pin 3.3 V TTL UART (no USB on the
+  board): hold BOOT while powering up, then flash the factory image
+  at `0x0` with esptool at 460800 baud. WiFi credentials are set
+  over serial after flashing (key `w`) — they are never compiled in.
+
+Serial console keys: `1` / `2` / `b` listen on Radio 1 / Radio 2 /
+both · `s` stats · `r` forwarding on/off · `a` ANSI colour ·
+`w` WiFi setup · `p` reset the settings code · `h` help.
+
+## Firmware
+
+Current release: **rev 0.6.0** — see
+[Releases](https://github.com/chadodes/MultipassRelayStation/releases)
+for the factory bins (plus an archive release with every earlier
+stage build). Each stage of the build is a self-contained
+PlatformIO project in its own folder (`stage-a-sniffer/` …
+`stage-e-settings/`, the current firmware), with its own README.
+`SPEC.md` carries the full design and the stage-by-stage build log.
+
+**Building:** PlatformIO with the pioarduino platform (55.03.312),
+RadioLib 7.8.1, and Adafruit NeoPixel. The vendored `lib/` copies
+used for the offline builds aren't committed — a fresh clone
+resolves RadioLib via `lib_deps`; pin 7.8.1 for an exact match with
+the shipped builds.
+
+## Roadmap
+
+- **Home Assistant via MQTT** — publish the station's health and
+  traffic stats (counters, noise floor, utilisation, forwarding
+  state, uptime) to Home Assistant, with a silence alert if the
+  station ever stops reporting (SPEC.md §8).
 
 ## Firmware revisions and bin naming (decided 2026-12-02)
 
 Release bins are named `multipass-stage-<x>-v<rev>.bin` and the same
-revision prints in the firmware's boot banner. The minor number is the
-stage: A = 0.1, B = 0.2, C = 0.3, D = 0.4, E = 0.5; **1.0.0** is the
-complete bridge. The patch number bumps for every build handed over
-within a stage (0.2.0 = first Stage B build, 0.2.1 = + LED feedback
-and serial colour, …). Named bins live in their stage's project
-folder, next to the source.
+revision prints in the firmware's boot banner. The minor number is
+the stage: A = 0.1, B = 0.2, C = 0.3, D = 0.4, E = 0.5; **1.0.0** is
+the complete bridge. The patch number bumps for every build handed
+over within a stage (0.2.0 = first Stage B build, 0.2.1 = + LED
+feedback and serial colour, …). Named bins live in their stage's
+project folder, next to the source.
+
+---
+
+Designed by Chad Ringström, 2026 · Niverville, Manitoba
