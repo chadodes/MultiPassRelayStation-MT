@@ -39,7 +39,7 @@ details are never compiled into the firmware. Serial shows
 ## 3. What appears
 
 One device — **Multipass Relay Station** (LilyGO T-LoRa Dual) —
-with 23 entities:
+with 24 entities:
 
 - **Forwarding** (binary sensor), **Uptime**, **WiFi signal**,
   **Free heap**, **Seen table**, **TX queue**
@@ -47,6 +47,10 @@ with 23 entities:
   duplicates, noise floor, channel utilisation, preset**
 - **Last message** — the newest decoded channel text, with `from`
   and `side` (which channel) as attributes
+- **Last position** (rev 0.7.1+) — the newest decoded GPS fix; the
+  state is the sender, and `latitude` / `longitude` ride along as
+  attributes, which is exactly what Home Assistant's Map card
+  plots
 
 Stats publish every 30 s to `multipass/state` (one JSON document;
 each entity picks its field out of it). Decoded texts publish to
@@ -82,6 +86,17 @@ mode: single
 ```
 
 ## 5. Dashboard card (Lovelace)
+
+![The Multipass card stack running live in Home Assistant](images/ha-dashboard.png)
+
+*The stack after ~17 h of soaking on rev 0.7.1 (2026-12-03). The
+noise-floor graph earns its keep: Radio 1 (blue) holds ≈ −112 dBm
+while Radio 2 (yellow) shows an interferer's bursts spiking
+toward −70 dBm — still present with both antennas indoors, but
+bursty rather than the solid plateau seen on the outdoor antenna.
+Last decoded message, utilisation gauges, and the bridge counters
+(414 packets received, 197 cross-side bridges in the first 17 h)
+all read live from the MQTT entities.*
 
 A starting layout — status strip, the two noise floors charted
 (the fastest way to spot an RF interferer near either antenna),
@@ -141,6 +156,7 @@ in that case.
 | `multipass/state` | Full stats JSON, every 30 s | yes |
 | `multipass/availability` | `online` / `offline` (Last Will) | yes |
 | `multipass/last_message` | `{"text","from","side"}` per decoded text | yes |
+| `multipass/last_position` | `{"latitude","longitude","from","side"}` per decoded position | yes |
 | `homeassistant/…/config` | MQTT discovery, republished on connect | yes |
 
 Publish-only: the station subscribes to nothing, so there is no
