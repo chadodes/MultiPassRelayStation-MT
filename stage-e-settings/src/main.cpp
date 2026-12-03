@@ -1,5 +1,5 @@
 /*
-  MultipassRelayStation — Stage E: bridge + WiFi dashboard (§11)
+  MultipassRelayStation — Stage E: bridge + dashboard + MQTT (§11)
   -------------------------------------------------------------------
   Everything from Stage D (the full SPEC §4 bridge: first sighting
   is bridged cross-side then repeated same-side, hop −1 each;
@@ -65,6 +65,7 @@
 #include <SPI.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <PubSubClient.h>
 #include <Preferences.h>
 #include <ESPmDNS.h>
 #include "mbedtls/aes.h"
@@ -98,7 +99,7 @@
 // (A=0.1, B=0.2, C=0.3, D=0.4, E=0.5; 1.0.0 = full bridge), patch
 // bumps per build handed to Chad. Release bins are named
 // multipass-stage-<x>-v<rev>.bin.
-#define FW_REV "0.6.0"
+#define FW_REV "0.7.0"
 
 // ---- Meshtastic protocol constants (SPEC.md §2) -------------------------
 // Default public-channel PSK (Meshtastic Channels.h `defaultpsk`).
@@ -480,7 +481,7 @@ static void printHelp()
   Serial.println(F("commands: 1 = R1 only, 2 = R2 only, "
                    "b = both, s = stats, c = clear seen-table, "
                    "a = ANSI colour on/off, r = forwarding on/off, "
-                   "w = set WiFi credentials, "
+                   "w = set WiFi credentials, m = MQTT broker setup, "
                    "p = reset web settings code to 1234, h = help"));
 }
 
@@ -936,6 +937,9 @@ static bool pbSkip(const uint8_t *&p, const uint8_t *end, uint32_t wire)
 
 // Decrypt + decode one first-sighting packet payload and log a
 // terminal line for the app types worth showing. Silent on failure.
+static void mqttPublishMessage(const char *side, const char *who,
+                                 const char *text);
+
 static void decodeAndLog(const char *sideTag, uint32_t from, uint32_t to,
                          uint32_t id, const uint8_t *enc, size_t encLen)
 {
@@ -995,6 +999,7 @@ static void decodeAndLog(const char *sideTag, uint32_t from, uint32_t to,
     line += ": ";
     line += text;
     logPush(line);
+    mqttPublishMessage(sideTag, who, text);
   } else if (portnum == 4) {  // NODEINFO_APP: User {1 id, 2 long, 3 short}
     char lname[48] = "", sname[24] = "";
     const uint8_t *q = payload, *qend = payload + payloadLen;
@@ -1063,6 +1068,9 @@ static void decodeAndLog(const char *sideTag, uint32_t from, uint32_t to,
 static WebServer webServer(80);
 static Preferences prefs;
 static String wifiSsid, wifiPass;
+static String mqttHost, mqttUser, mqttPass;
+static uint16_t mqttPort = 1883;
+static bool mqttUp = false;
 static bool webRunning = false;
 static bool webRoutesSet = false;
 static uint32_t lastWifiTryMs = 0;
@@ -1102,6 +1110,10 @@ static void loadSettings()
   settingsPin = prefs.getString("setpin", "1234");
   stationLongName = prefs.getString("lname", "Multipass Relay");
   stationShortName = prefs.getString("sname", "MPAS");
+  mqttHost = prefs.getString("mqhost", "");
+  mqttPort = prefs.getUShort("mqport", 1883);
+  mqttUser = prefs.getString("mquser", "");
+  mqttPass = prefs.getString("mqpass", "");
   prefs.end();
   if (setPreset1 >= NUM_PRESETS)
     setPreset1 = PRESET_LF;
@@ -1562,6 +1574,11 @@ static void handleJson()
   j += WiFi.localIP().toString();
   j += "\",\"rssi\":";
   j += WiFi.RSSI();
+  j += "}";
+  j += ",\"mqtt\":{\"broker\":\"";
+  j += mqttHost;
+  j += "\",\"connected\":";
+  j += mqttUp ? "true" : "false";
   j += "}";
   sideJson(j, "radio1", kSideLF, c1, lastPkt1, noiseFloor1, 0);
   sideJson(j, "radio2", kSideLT, c2, lastPkt2, noiseFloor2, 1);
@@ -2123,6 +2140,330 @@ static uint8_t wifiPrompt = 0;  // 0 idle, 1 = SSID line, 2 = password line
 static String wifiLineBuf;
 static String wifiNewSsid;
 
+
+// ---- MQTT publishing for Home Assistant (SPEC §8, rev 0.7.0) ---------
+// Publish-only. Stats go to one JSON state topic every 30 s; Home
+// Assistant learns the entities from MQTT discovery configs that are
+// re-published (retained) on every connect. Availability rides the
+// broker Last Will: if the station dies, the broker itself posts
+// "offline" and every entity goes unavailable in HA — the hook the
+// HA-side silence alert uses. Broker settings live in NVS and are
+// set over serial ('m'); nothing is compiled in.
+#define MQTT_BASE "multipass"
+#define MQTT_STATE_T MQTT_BASE "/state"
+#define MQTT_AVAIL_T MQTT_BASE "/availability"
+#define MQTT_MSG_T MQTT_BASE "/last_message"
+
+static WiFiClient mqttNet;
+static PubSubClient mqtt(mqttNet);
+static uint32_t mqttNextTryMs = 0;
+static uint32_t mqttLastPubMs = 0;
+
+static String jsonEsc(const char *s)
+{
+  String o;
+  for (const char *q = s; *q; q++) {
+    char ch = *q;
+    if (ch == '"' || ch == '\\') {
+      o += '\\';
+      o += ch;
+    } else if (ch >= 0x20)
+      o += ch;
+  }
+  return o;
+}
+
+static void mqttPublishMessage(const char *side, const char *who, const char *text)
+{
+  if (!mqttUp)
+    return;
+  String j = "{\"text\":\"";
+  j += jsonEsc(text);
+  j += "\",\"from\":\"";
+  j += jsonEsc(who);
+  j += "\",\"side\":\"";
+  j += jsonEsc(side);
+  j += "\"}";
+  mqtt.publish(MQTT_MSG_T, j.c_str(), true);
+}
+
+static void discPub(const char *comp, const char *key, String payload)
+{
+  String topic = "homeassistant/";
+  topic += comp;
+  topic += "/multipass/";
+  topic += key;
+  topic += "/config";
+  payload += ",\"dev\":{\"ids\":[\"multipass_dc47b6d9\"],\"name\":"
+             "\"Multipass Relay Station\",\"mdl\":\"LilyGO T-LoRa Dual\","
+             "\"mf\":\"Chad Ringstrom\",\"sw\":\"" FW_REV "\"}}";
+  mqtt.publish(topic.c_str(), payload.c_str(), true);
+}
+
+static String discBase(const char *name, const char *key, const char *statT,
+                       const char *tpl)
+{
+  String p = "{\"name\":\"";
+  p += name;
+  p += "\",\"uniq_id\":\"multipass_";
+  p += key;
+  p += "\",\"stat_t\":\"";
+  p += statT;
+  p += "\"";
+  if (tpl) {
+    p += ",\"val_tpl\":\"";
+    p += tpl;
+    p += "\"";
+  }
+  p += ",\"avty_t\":\"" MQTT_AVAIL_T "\"";
+  return p;
+}
+
+static void discSensor(const char *key, const char *name, const char *tpl,
+                       const char *unit, const char *devCla,
+                       const char *statCla)
+{
+  String p = discBase(name, key, MQTT_STATE_T, tpl);
+  if (unit) {
+    p += ",\"unit_of_meas\":\"";
+    p += unit;
+    p += "\"";
+  }
+  if (devCla) {
+    p += ",\"dev_cla\":\"";
+    p += devCla;
+    p += "\"";
+  }
+  if (statCla) {
+    p += ",\"stat_cla\":\"";
+    p += statCla;
+    p += "\"";
+  }
+  discPub("sensor", key, p);
+}
+
+static void discRadio(const char *rk, const char *label)
+{
+  char key[24], name[44], tpl[48];
+  struct Row {
+    const char *suffix, *field, *what, *unit, *devCla, *statCla;
+  };
+  static const Row rows[] = {
+      {"rx", "rx", "received", nullptr, nullptr, "total_increasing"},
+      {"tx", "tx", "transmitted", nullptr, nullptr, "total_increasing"},
+      {"bridged", "br", "bridged", nullptr, nullptr, "total_increasing"},
+      {"new", "new", "new packets", nullptr, nullptr, "total_increasing"},
+      {"dup", "dup", "duplicates", nullptr, nullptr, "total_increasing"},
+      {"noise", "nf", "noise floor", "dBm", "signal_strength", "measurement"},
+      {"util", "util", "channel utilisation", "%", nullptr, "measurement"},
+      {"preset", "preset", "preset", nullptr, nullptr, nullptr},
+  };
+  for (const Row &r : rows) {
+    snprintf(key, sizeof(key), "%s_%s", rk, r.suffix);
+    snprintf(name, sizeof(name), "%s %s", label, r.what);
+    snprintf(tpl, sizeof(tpl), "{{ value_json.%s.%s }}", rk, r.field);
+    discSensor(key, name, tpl, r.unit, r.devCla, r.statCla);
+  }
+}
+
+static void mqttPublishDiscovery()
+{
+  {
+    String p = discBase("Forwarding", "forwarding", MQTT_STATE_T,
+                        "{{ value_json.fwd }}");
+    p += ",\"pl_on\":\"True\",\"pl_off\":\"False\"";
+    discPub("binary_sensor", "forwarding", p);
+  }
+  discSensor("uptime", "Uptime", "{{ value_json.up }}", "s", "duration",
+             nullptr);
+  discSensor("wifi_rssi", "WiFi signal", "{{ value_json.rssi }}", "dBm",
+             "signal_strength", "measurement");
+  discSensor("heap", "Free heap", "{{ value_json.heap }}", "kB", nullptr,
+             "measurement");
+  discSensor("seen", "Seen table", "{{ value_json.seen }}", nullptr, nullptr,
+             "measurement");
+  discSensor("queue", "TX queue", "{{ value_json.q }}", nullptr, nullptr,
+             "measurement");
+  discRadio("r1", "Radio 1");
+  discRadio("r2", "Radio 2");
+  {
+    String p = discBase("Last message", "last_message", MQTT_MSG_T,
+                        "{{ value_json.text }}");
+    p += ",\"json_attr_t\":\"" MQTT_MSG_T "\"";
+    discPub("sensor", "last_message", p);
+  }
+}
+
+static void mqttSideJson(String &j, const char *key, const SideConfig &cfg,
+                         const Counters &c, float noise, int sideIdx)
+{
+  j += ",\"";
+  j += key;
+  j += "\":{\"preset\":\"";
+  j += cfg.preset;
+  j += "\",\"rx\":";
+  j += c.rx;
+  j += ",\"tx\":";
+  j += c.txRepeat;
+  j += ",\"br\":";
+  j += c.txBridge;
+  j += ",\"new\":";
+  j += c.newPkt;
+  j += ",\"dup\":";
+  j += c.dup;
+  j += ",\"nf\":";
+  j += (noise == 0.0f) ? "null" : String(noise, 1);
+  j += ",\"util\":";
+  j += String(utilPercent(sideIdx, millis()), 1);
+  j += "}";
+}
+
+static void mqttPublishState()
+{
+  String j = "{\"up\":";
+  j += millis() / 1000;
+  j += ",\"heap\":";
+  j += ESP.getFreeHeap() / 1024;
+  j += ",\"rssi\":";
+  j += WiFi.RSSI();
+  j += ",\"fwd\":";
+  j += forwardOn ? "true" : "false";
+  j += ",\"seen\":";
+  j += seenStored;
+  j += ",\"q\":";
+  j += txQueueDepth();
+  mqttSideJson(j, "r1", kSideLF, c1, noiseFloor1, 0);
+  mqttSideJson(j, "r2", kSideLT, c2, noiseFloor2, 1);
+  j += "}";
+  if (mqtt.publish(MQTT_STATE_T, j.c_str(), true))
+    mqttLastPubMs = millis();
+}
+
+static void mqttConnect()
+{
+  mqtt.setServer(mqttHost.c_str(), mqttPort);
+  mqtt.setBufferSize(2048);
+  bool ok;
+  if (mqttUser.length())
+    ok = mqtt.connect("multipass-dc47b6d9", mqttUser.c_str(),
+                      mqttPass.c_str(), MQTT_AVAIL_T, 1, true, "offline");
+  else
+    ok = mqtt.connect("multipass-dc47b6d9", nullptr, nullptr, MQTT_AVAIL_T,
+                      1, true, "offline");
+  if (!ok) {
+    Serial.print(F("MQTT: connect to "));
+    Serial.print(mqttHost);
+    Serial.print(F(" failed, rc="));
+    Serial.println(mqtt.state());
+    return;
+  }
+  mqttUp = true;
+  mqtt.publish(MQTT_AVAIL_T, "online", true);
+  mqttPublishDiscovery();
+  mqttPublishState();
+  Serial.print(F("MQTT: connected to "));
+  Serial.print(mqttHost);
+  Serial.println(F(" — discovery + state published"));
+}
+
+static void mqttService()
+{
+  if (mqttHost.length() == 0 || WiFi.status() != WL_CONNECTED)
+    return;
+  if (mqtt.connected()) {
+    mqttUp = true;
+    mqtt.loop();
+    if (millis() - mqttLastPubMs >= 30000)
+      mqttPublishState();
+  } else {
+    mqttUp = false;
+    if ((int32_t)(millis() - mqttNextTryMs) >= 0) {
+      mqttNextTryMs = millis() + 15000;
+      mqttConnect();
+    }
+  }
+}
+
+// Serial 'm' prompt: broker host, port, username, password — the
+// same pattern as the WiFi prompt; the password echoes as '*'.
+static uint8_t mqttPrompt = 0;  // 0 idle, 1 host, 2 port, 3 user, 4 pass
+static String mqttLineBuf, mqNewHost, mqNewUser;
+static uint16_t mqNewPort = 1883;
+
+static void mqttPromptStart()
+{
+  mqttPrompt = 1;
+  mqttLineBuf = "";
+  Serial.println();
+  Serial.println(F("MQTT broker setup (for Home Assistant). "
+                   "Blank host disables MQTT."));
+  Serial.print(F("Current: "));
+  if (mqttHost.length()) {
+    Serial.print(mqttHost);
+    Serial.print(':');
+    Serial.println(mqttPort);
+  } else
+    Serial.println(F("not set"));
+  Serial.print(F("Broker host/IP: "));
+}
+
+static bool mqttPromptChar(char ch)
+{
+  if (mqttPrompt == 0)
+    return false;
+  if (ch == '\r')
+    return true;
+  if (ch != '\n') {
+    mqttLineBuf += ch;
+    if (mqttPrompt == 4)
+      Serial.print('*');
+    return true;
+  }
+  Serial.println();
+  if (mqttPrompt == 1) {
+    mqNewHost = mqttLineBuf;
+    mqttLineBuf = "";
+    mqttPrompt = 2;
+    Serial.print(F("Port (blank = 1883): "));
+    return true;
+  }
+  if (mqttPrompt == 2) {
+    mqNewPort = mqttLineBuf.length() ? (uint16_t)mqttLineBuf.toInt() : 1883;
+    if (mqNewPort == 0)
+      mqNewPort = 1883;
+    mqttLineBuf = "";
+    mqttPrompt = 3;
+    Serial.print(F("Username (blank = none): "));
+    return true;
+  }
+  if (mqttPrompt == 3) {
+    mqNewUser = mqttLineBuf;
+    mqttLineBuf = "";
+    mqttPrompt = 4;
+    Serial.print(F("Password (blank = none): "));
+    return true;
+  }
+  mqttPrompt = 0;
+  prefs.begin("multipass", false);
+  prefs.putString("mqhost", mqNewHost);
+  prefs.putUShort("mqport", mqNewPort);
+  prefs.putString("mquser", mqNewUser);
+  prefs.putString("mqpass", mqttLineBuf);
+  prefs.end();
+  mqttHost = mqNewHost;
+  mqttPort = mqNewPort;
+  mqttUser = mqNewUser;
+  mqttPass = mqttLineBuf;
+  mqttLineBuf = "";
+  if (mqtt.connected())
+    mqtt.disconnect();
+  mqttUp = false;
+  mqttNextTryMs = 0;
+  Serial.println(mqttHost.length() ? F("MQTT settings saved — connecting.")
+                                   : F("MQTT disabled."));
+  return true;
+}
+
 static void wifiPromptStart()
 {
   wifiPrompt = 1;
@@ -2399,7 +2740,9 @@ void loop()
   serviceBeacon();
   if (Serial.available()) {
     char c = (char)Serial.read();
-    if (wifiPromptChar(c)) {
+    if (mqttPromptChar(c)) {
+      // consumed by the MQTT broker prompt
+    } else if (wifiPromptChar(c)) {
       // consumed by the WiFi credential prompt
     } else switch (c) {
     case '1':
@@ -2450,6 +2793,9 @@ void loop()
       Serial.print(F("Forwarding "));
       Serial.println(forwardOn ? F("ON") : F("OFF (Stage B behaviour)"));
       break;
+    case 'm':
+      mqttPromptStart();
+      break;
     case 'w':
       wifiPromptStart();
       break;
@@ -2482,6 +2828,7 @@ void loop()
   ledService();
   serviceTxQueue();
   wifiService();
+  mqttService();
   if (rebootDueMs && (int32_t)(millis() - rebootDueMs) >= 0) {
     Serial.println(F("Rebooting to apply new settings..."));
     Serial.flush();

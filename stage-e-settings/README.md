@@ -1,4 +1,25 @@
-# MultipassRelayStation — Stage E rev 0.6.0 (preset / gain settings)
+# MultipassRelayStation — Stage E rev 0.7.0 (preset / gain settings)
+
+Rev 0.7.0 (2026-12-02) — MQTT for Home Assistant (SPEC §8):
+- **Publish-only MQTT** (PubSubClient 2.8, vendored): full stats
+  JSON to `multipass/state` every 30 s; decoded texts to
+  `multipass/last_message` as they arrive; **MQTT discovery**
+  configs republished (retained) on every connect — one HA device
+  with 23 entities (forwarding, uptime, WiFi, heap, seen, queue,
+  per-radio counters / noise floor / utilisation / preset, last
+  message). Availability rides the broker **Last Will**
+  (`multipass/availability`), so a dead station goes unavailable
+  in HA within seconds.
+- Broker settings are runtime-only like the WiFi creds: serial
+  **`m`** prompt (host, port, user, password), NVS keys
+  mqhost/mqport/mquser/mqpass; blank host disables. `/json` gains
+  an `mqtt` status object. HA-side guide (broker setup, silence
+  alert automation, Lovelace YAML): `docs/home-assistant.md`.
+`multipass-stage-e-v0.7.0.bin` — factory image, 1,159,808 B,
+SHA-256 starts `9bda7c5a6a32f7eb`. Confirmed running
+2026-12-02 — MQTT connected, entities live in Home Assistant.
+
+---
 
 Rev 0.6.0 (2026-12-02) — the identity update (first slice of
 SPEC §8 v2):
