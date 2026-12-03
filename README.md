@@ -104,6 +104,27 @@ the shipped builds.
   state, uptime) to Home Assistant, with a silence alert if the
   station ever stops reporting (SPEC.md §8).
 
+## If you like this project, you may also like my other projects
+
+- **[Meshtastic for the T-LoRa Dual](https://github.com/chadodes/tlora-dual-meshtastic)** —
+  a Meshtastic firmware variant for the same board (the first for a
+  classic-ESP32 + LR1121 variant): boot-time radio select between
+  the indoor and outdoor antennas, full Meshtastic app support.
+  Flash it from your browser with the
+  [web flasher](https://chadodes.github.io/tlora-dual-meshtastic/).
+- **[MeshCore for the T-LoRa Dual](https://github.com/chadodes/lilygo-dual-mesh)** —
+  a MeshCore port for the same hardware: companion and repeater
+  firmware that use both radios, with Wi-Fi and Bluetooth
+  transports. Browser flashing at the
+  [web flasher](https://chadodes.github.io/lilygo-dual-mesh/).
+- **[VicTouch7](https://github.com/chadodes/VicTouch7)** —
+  a 7″ touchscreen HID device for viewing and controlling Victron
+  gear over Modbus.
+- **[MSP Deploy Kit](https://github.com/chadodes/MSP-Deploy-Kit)** —
+  a Windows 11 deployment kit for MSPs and IT admins: take a new
+  laptop from sealed box to fully deployed from a USB stick.
+  Project site: [mspdeploy.help](https://mspdeploy.help).
+
 ## Firmware revisions and bin naming (decided 2026-12-02)
 
 Release bins are named `multipass-stage-<x>-v<rev>.bin` and the same
