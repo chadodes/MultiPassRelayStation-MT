@@ -83,7 +83,7 @@ both · `s` stats · `r` forwarding on/off · `a` ANSI colour ·
 
 ## Firmware
 
-Current release: **rev 0.6.0** — see
+Current release: **rev 0.7.0** — see
 [Releases](https://github.com/chadodes/MultipassRelayStation/releases)
 for the factory bins (plus an archive release with every earlier
 stage build). Each stage of the build is a self-contained
@@ -99,10 +99,14 @@ the shipped builds.
 
 ## Roadmap
 
-- **Home Assistant via MQTT** — publish the station's health and
-  traffic stats (counters, noise floor, utilisation, forwarding
-  state, uptime) to Home Assistant, with a silence alert if the
-  station ever stops reporting (SPEC.md §8).
+- **Home Assistant via MQTT** — ✅ built in rev 0.7.0: the station
+  publishes its health and traffic stats (counters, noise floor,
+  utilisation, forwarding state, uptime, last decoded message) to
+  Home Assistant via MQTT discovery, with Last-Will availability
+  so a dead station goes unavailable in HA within seconds — the
+  hook for a silence alert. Setup guide:
+  [docs/home-assistant.md](docs/home-assistant.md). Still open
+  from SPEC.md §8: originated telemetry beacons.
 
 ## If you like this project, you may also like my other projects
 

@@ -208,6 +208,12 @@ Per received packet, in order:
 - **Home Assistant:** publish the §7 stats via MQTT (or the JSON
   endpoint polled by HA), with a silence/dead-station alert. For an
   unattended relay, the alert is the most valuable telemetry of all.
+  **Status (2026-12-02): BUILT in rev 0.7.0** — publish-only MQTT
+  with discovery (25 entities on one device), 30 s state topic,
+  per-text last-message topic, and Last-Will availability (the
+  silence alert hooks the resulting `unavailable` state on the HA
+  side). Broker settings via serial `m`, NVS-stored. HA-side guide:
+  `docs/home-assistant.md`. Telemetry beacons (above) still open.
 
 ## 9. What this firmware is not
 
@@ -370,10 +376,14 @@ Per received packet, in order:
   web chime on incoming terminal messages (WebAudio, toggle in
   the Live Traffic header, own traffic excluded); footer credit
   "Designed by Chad Ringström 2026". Confirmed running
-  2026-12-02 ("Working Perfectly"). Note 2026-12-02: the GitHub
-  repo still holds only the initial commit (README + SPEC v0.2);
-  all stage source, updated notes, and bins live in the local
-  workspace pending a sync Chad asked about.
+  2026-12-02 ("Working Perfectly"). Repo sync 2026-12-02: all
+  stage sources + updated README (incl. the Home Assistant /
+  MQTT roadmap section) + SPEC pushed to GitHub in 3 commits
+  (ecada4d, ef8386c, 72573ab) and verified. Bins published the
+  same day via two GitHub Releases (through Chad's Chrome):
+  v0.6.0 (current bin, marked Latest) and archive-0.1.0-0.5.7
+  (all 15 earlier bins, incl. the two -app images with the
+  benched-path warning).
 
 ## 12. Test checklist (Stage D acceptance)
 

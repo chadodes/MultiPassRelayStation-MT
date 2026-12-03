@@ -1,0 +1,102 @@
+# Multipass Relay Station — Lovelace card stack
+# Paste into any dashboard: Edit dashboard -> Add card -> Manual,
+# then replace the example content with everything below the line.
+# (Or add it as a whole view via the Raw configuration editor.)
+# Entity ids verified live in Home Assistant 2026-12-02.
+---
+type: vertical-stack
+cards:
+  - type: horizontal-stack
+    cards:
+      - type: tile
+        entity: binary_sensor.multipass_relay_station_forwarding
+        name: Forwarding
+      - type: tile
+        entity: sensor.multipass_relay_station_uptime
+        name: Uptime
+      - type: tile
+        entity: sensor.multipass_relay_station_wifi_signal
+        name: WiFi
+      - type: tile
+        entity: sensor.multipass_relay_station_free_heap
+        name: Free heap
+  - type: markdown
+    title: Last decoded message
+    content: >-
+      **{{ states('sensor.multipass_relay_station_last_message') }}**
+
+      — {{ state_attr('sensor.multipass_relay_station_last_message', 'from')
+      }} on {{ state_attr('sensor.multipass_relay_station_last_message',
+      'side') }}
+  - type: history-graph
+    title: Noise floor (24 h) — an interferer shows up as a plateau
+    hours_to_show: 24
+    refresh_interval: 30
+    entities:
+      - entity: sensor.multipass_relay_station_radio_1_noise_floor
+        name: Radio 1
+      - entity: sensor.multipass_relay_station_radio_2_noise_floor
+        name: Radio 2
+  - type: horizontal-stack
+    cards:
+      - type: gauge
+        entity: sensor.multipass_relay_station_radio_1_channel_utilisation
+        name: Radio 1 utilisation
+        min: 0
+        max: 50
+        severity:
+          green: 0
+          yellow: 20
+          red: 35
+      - type: gauge
+        entity: sensor.multipass_relay_station_radio_2_channel_utilisation
+        name: Radio 2 utilisation
+        min: 0
+        max: 50
+        severity:
+          green: 0
+          yellow: 20
+          red: 35
+  - type: horizontal-stack
+    cards:
+      - type: entities
+        title: Radio 1
+        entities:
+          - entity: sensor.multipass_relay_station_radio_1_preset
+            name: Preset
+          - entity: sensor.multipass_relay_station_radio_1_received
+            name: Received
+          - entity: sensor.multipass_relay_station_radio_1_transmitted
+            name: Transmitted
+          - entity: sensor.multipass_relay_station_radio_1_bridged
+            name: Bridged
+          - entity: sensor.multipass_relay_station_radio_1_new_packets
+            name: New
+          - entity: sensor.multipass_relay_station_radio_1_duplicates
+            name: Duplicates
+          - entity: sensor.multipass_relay_station_radio_1_noise_floor
+            name: Noise floor
+      - type: entities
+        title: Radio 2
+        entities:
+          - entity: sensor.multipass_relay_station_radio_2_preset
+            name: Preset
+          - entity: sensor.multipass_relay_station_radio_2_received
+            name: Received
+          - entity: sensor.multipass_relay_station_radio_2_transmitted
+            name: Transmitted
+          - entity: sensor.multipass_relay_station_radio_2_bridged
+            name: Bridged
+          - entity: sensor.multipass_relay_station_radio_2_new_packets
+            name: New
+          - entity: sensor.multipass_relay_station_radio_2_duplicates
+            name: Duplicates
+          - entity: sensor.multipass_relay_station_radio_2_noise_floor
+            name: Noise floor
+  - type: entities
+    title: Station
+    entities:
+      - entity: sensor.multipass_relay_station_seen_table
+        name: Seen table entries
+      - entity: sensor.multipass_relay_station_tx_queue
+        name: TX queue
