@@ -117,14 +117,6 @@ the shipped builds.
   firmware that use both radios, with Wi-Fi and Bluetooth
   transports. Browser flashing at the
   [web flasher](https://chadodes.github.io/lilygo-dual-mesh/).
-- **[VicTouch7](https://github.com/chadodes/VicTouch7)** —
-  a 7″ touchscreen HID device for viewing and controlling Victron
-  gear over Modbus.
-- **[MSP Deploy Kit](https://github.com/chadodes/MSP-Deploy-Kit)** —
-  a Windows 11 deployment kit for MSPs and IT admins: take a new
-  laptop from sealed box to fully deployed from a USB stick.
-  Project site: [mspdeploy.help](https://mspdeploy.help).
-
 ## Firmware revisions and bin naming (decided 2026-12-02)
 
 Release bins are named `multipass-stage-<x>-v<rev>.bin` and the same
