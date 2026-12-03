@@ -158,10 +158,12 @@ Per received packet, in order:
 
 ## 7. Status and operator interface (v1)
 
-- **NeoPixel language:** green flash = packet received, red flash =
-  same-side repeat TX, blue flash = bridge TX, slow dim heartbeat =
-  alive. (Deliberately distinct from the Meshtastic build's colours —
-  this is a different appliance.)
+- **NeoPixel language** (decided 2026-12-02, Chad — replaces the
+  colour-per-role scheme from the v0.1 draft): the blink **count**
+  names the radio — Radio 1 = 1 blink, Radio 2 = 2 blinks; the
+  **colour** names the direction — green = received, red =
+  transmitted. One white blink at boot = LED alive. Implemented in
+  Stage B (green live; red wired, first used when Stage C transmits).
 - **Serial console** (115200): boot log, per-packet debug at a
   configurable verbosity, and a stats dump on demand.
 - **WiFi web dashboard** — the primary way to check on the station:
@@ -242,18 +244,136 @@ Per received packet, in order:
   print (`from`, `id`, hash, hop_limit, RSSI/SNR) for real LongFast
   traffic; then the same for LongTurbo. Proves the §2 radio parameters
   against the live meshes with zero transmission. *This stage de-risks
-  everything else.*
+  everything else.* — **DONE 2026-12-02:** live valid traffic captured
+  on both presets, each radio solo and both concurrently (final tally
+  R1 8/8 valid, R2 6/6 valid, 0 hash misses, 0 CRC failures); §2
+  parameters verified on air.
 - **Stage B — Dual RX + seen-table.** Both radios receiving
   concurrently; dedup logic live; still no TX. Proves shared-SPI
-  concurrency and the table under real traffic.
+  concurrency and the table under real traffic. (Concurrency half was
+  already proven by Stage A's both-radios test, 2026-12-02.) Firmware
+  built 2026-12-02 (`stage-b-seentable/`; rev 0.2.1 with LED feedback
+  and ANSI serial colour, 399,168 B) — **flash test PASSED 2026-12-02:**
+  live traffic classified correctly on both sides (DualBooter repeats
+  → NEW then DUP at hop −1; the Super Base Duo's triple broadcasts
+  collapsed to 1 NEW + 2 DUP each; counters and table occupancy agreed
+  exactly, 0 hash misses, 0 CRC failures). Stage B complete.
 - **Stage C — Repeater.** Same-side repeat on one preset only
   (LongFast), hop decrement + suppression live. Verify with two of
-  Chad's nodes: no duplicates, no loops.
+  Chad's nodes: no duplicates, no loops. Firmware built 2026-12-02
+  (`stage-c-repeater/`, rev 0.3.0, 402,848 B): randomised 250–1000 ms
+  backoff, single pending slot (txBusy counter), `r` toggle, ANSI
+  colour now OFF by default (`a` enables it — Chad's miniterm console
+  renders the codes raw; PuTTY renders them properly). Flash test
+  2026-12-02: the repeater WORKS (NEW → TX with hop 5→4, twice,
+  counters exact) — one bug: a phantom "too short: 0 bytes" reception
+  after every TX (RX handler firing on an empty buffer in the TX→RX
+  transition). Fixed in rev 0.3.1 (IRQ state cleared + latched flag
+  dropped after TX; zero-length triggers silently re-arm). Retest
+  PASSED 2026-12-02: two more NEW → TX cycles (hop 5→4), short=0,
+  all counters clean on both radios — **Stage C complete.**
 - **Stage D — Full bridge.** Cross-side both directions + airtime
   guards. Verify: a text sent on LongFast appears on a LongTurbo node
-  and vice versa; duplicates still zero; 24 h soak.
+  and vice versa; duplicates still zero; 24 h soak. Firmware built
+  2026-12-02 (`stage-d-bridge/`, rev 0.4.0, 404,256 B): serialised
+  6-job TX queue (bridge due 200–800 ms, repeat 1000–2000 ms),
+  preamble listen-check with deferral, duty cap 6 s/min per side +
+  bridge rate limit 20/min per direction (drops counted as guard=).
+  Flash test PASSED 2026-12-02: both directions bridged first try —
+  DualBooter's "bridge test 1" appeared in the Super Base Duo's
+  LongTurbo channel, the SBD's "bridge test 2" bridged back and
+  showed **Delivered to mesh** (first time ever on LongTurbo; its
+  retransmission triples gone). Bonus proof: real nodes on BOTH
+  sides relayed the bridged packets onward (echoes heard back at
+  hop 3/5 on LT and hop 5/7 on LF, both correctly classified DUP).
+  All counters reconciled exactly, guard=0. Remaining: 24 h soak.
 - **Stage E — Dashboard.** WiFi status page + JSON + noise-floor
-  sampling.
+  sampling. Firmware built 2026-12-02 (`stage-e-dashboard/`, rev
+  0.5.0, 1,096,176 B): read-only status page at / and /json (uptime,
+  per-side counters, last packet with RSSI/SNR, noise floor via
+  idle RSSI sampling every ~10 s, channel-utilisation estimate,
+  free heap), mDNS at multipass.local, WiFi creds runtime-set via
+  serial 'w' into NVS (never compiled in). Supply voltage omitted —
+  the board has no rail-sense divider. Flash test PASSED 2026-12-02:
+  credentials set over serial (password masked), connected to
+  Ringstrom.2.Unifi at 192.168.0.218, dashboard verified in Chad's
+  browser AND independently via /json fetched over the LAN (values
+  matched exactly) — noise floors −108.9 dBm (LF) / −108.6 dBm (LT),
+  utilisation ~1–3% at bench traffic, bridge regression with WiFi
+  on passed both directions. Reboot persistence confirmed
+  2026-12-02 (power-cycled, rejoined WiFi from NVS on its own;
+  verified over the LAN — uptime 40 s, counters zeroed). **Stage E
+  complete.** The preset-dropdown settings UI (§7, v0.2) is the
+  follow-on step.
+- **Stage E rev 0.5.1 — web UI overhaul** (built 2026-12-02,
+  `stage-e-webui/`, 1,123,088 B, SHA-256 starts 7589712de5c2d8f1):
+  dashboard redesigned in the Opus brochure palette (navy / lime
+  #A9D92B / cyan, sampled from the cover), big-number KPI cards,
+  in-place updates via /json polling (no page reload). New retro
+  green terminal on the page shows decoded channel traffic with
+  sender + timestamp: payloads AES-CTR-decrypted with the published
+  default key (nonce per Meshtastic's initNonce), minimal protobuf
+  decode of Data/User/Position, node names learned from nodeinfo,
+  first sightings only, /log endpoint, NTP-synced Manitoba clock
+  (uptime stamps before sync). PKI DMs and AEAD channels do not
+  decode. Flashed 2026-12-02 — station verified back online on
+  0.5.1 via /json. Lesson: the merged factory bin pads the NVS
+  region (0x9000–0xE000) with 0xFF, so a factory flash wipes
+  stored WiFi creds (Chad re-entered them once); same-family
+  upgrades must use the app-only image at 0x10000 to preserve
+  NVS. Flash test PASSED 2026-12-02 (Chad: UI and terminal all
+  working — "everything is amazing").
+- **Stage E rev 0.5.2 — preset / gain settings UI** (built
+  2026-12-02, `stage-e-settings/`; app image 1,073,184 B SHA-256
+  starts 511118c073f2ce40, factory 1,138,720 B starts
+  382dcd6d90ef6150): §7 settings surface. Per radio, NVS-persisted,
+  apply-on-reboot: preset dropdown (all 16 usable Meshtastic
+  presets; names/BW/SF/CR from the 2.8.3 tables, VERY_LONG_SLOW
+  excluded as nameless/parameterless there; freq slot = djb2(name)
+  mod round(26 MHz / slot width), US plan — LF 906.875/0x08 and
+  LT 908.750/0x76 reproduced exactly), TX-power knob −9…+22 dBm
+  (HP PA always forced — the board's only routed PA), RX boosted
+  gain toggle. Auth per Chad (2026-12-02): stats open on the LAN,
+  settings behind a 4-digit code (NVS, default 1234, changeable on
+  the page, serial 'p' resets; RAM session cookie; 5 wrong tries
+  → 1-min lockout). Same-preset-on-both refused in page, handler,
+  and boot guard. First flash attempt boot-looped (ROM flash
+  read err 1000 / ets_main.c 371 — bootloader region overwritten;
+  bins verified good, app-only upgrade path benched in favour of
+  factory flashes); recovered by erase + factory flash, 0.5.2
+  confirmed running. **Rev 0.5.3** (built 2026-12-02, factory
+  1,139,440 B, SHA-256 starts 00b9a198c449f99b): terminal position
+  lines render their coordinates as a blue underlined link opening
+  Google Maps in a new tab; confirmed running. **Rev 0.5.4**
+  (built 2026-12-02, factory 1,141,296 B, SHA-256 starts
+  da5387e8d2bd0831): code-protected Forwarding ON/OFF switch in
+  the settings card (POST /fwd) flipping the existing forwardOn
+  flag live, queue cleared on off, persisted to NVS — the header
+  pill reflects it; confirmed running. **Rev 0.5.5** (built
+  2026-12-02, factory 1,145,792 B, SHA-256 starts a1c06d48d840):
+  web messaging — a code-unlocked Messaging card sends broadcast
+  texts as the station (!dc47b6d9) on Radio 1 / Radio 2 / Both
+  (full packet build + AES-CTR, KIND_ORIGIN TX jobs, own id
+  pre-seeded in the seen-table). Never flashed — superseded by
+  **Rev 0.5.6** (built 2026-12-02, factory 1,145,904 B, SHA-256
+  starts cc7f0223a8ae): Settings header shows live LOCKED /
+  UNLOCKED state instead of "PROTECTED BY A 4-DIGIT CODE".
+  Never flashed — superseded by **Rev 0.5.7** (built 2026-12-02,
+  factory 1,146,384 B, SHA-256 starts efd75cb940920122): header
+  Uptime pill ticks every second (counted in the browser between
+  the 5 s /json polls, seeded from uptimeSec); confirmed
+  running. **Rev 0.6.0** (built 2026-12-02, factory 1,150,256 B,
+  SHA-256 starts df1d14a89d32dfca) — first slice of §8 v2:
+  nodeinfo identity beacons on both channels (~20 s after boot,
+  then hourly) as !dc47b6d9 with NVS-configurable long/short
+  names (Settings boxes, defaults Multipass Relay / MPAS);
+  web chime on incoming terminal messages (WebAudio, toggle in
+  the Live Traffic header, own traffic excluded); footer credit
+  "Designed by Chad Ringström 2026". Confirmed running
+  2026-12-02 ("Working Perfectly"). Note 2026-12-02: the GitHub
+  repo still holds only the initial commit (README + SPEC v0.2);
+  all stage source, updated notes, and bins live in the local
+  workspace pending a sync Chad asked about.
 
 ## 12. Test checklist (Stage D acceptance)
 
