@@ -1,0 +1,2497 @@
+/*
+  MultipassRelayStation — Stage E: bridge + WiFi dashboard (§11)
+  -------------------------------------------------------------------
+  Everything from Stage D (the full SPEC §4 bridge: first sighting
+  is bridged cross-side then repeated same-side, hop −1 each;
+  suppression cancels repeats only; serialised TX queue with
+  preamble listen check and airtime guards). Stage E adds the
+  SPEC §7 operator surface: a WiFi web dashboard — a self-contained
+  status page at / and a JSON endpoint at /json showing uptime,
+  per-side counters, last packet per side with RSSI/SNR, noise
+  floor per radio (idle-channel RSSI sampling), a channel-
+  utilisation estimate per side, and free heap. The dashboard is
+  READ-ONLY — nothing can be changed over HTTP in this stage.
+  WiFi credentials are runtime-set only (serial 'w', stored in
+  NVS), never compiled in. The 'r' key toggles all forwarding off.
+  ANSI colour is OFF by default (Chad's miniterm console shows the
+  codes raw); 'a' enables it for terminals like PuTTY.
+
+  Radio parameters are Meshtastic's exact preset values, verified
+  2026-12-01 from Chad's own Meshtastic 2.8.3 source tree:
+    LongFast : 906.875 MHz, BW 250 kHz, SF 11, CR 4/5, sync 0x2B, pre 16
+    LongTurbo: 908.750 MHz, BW 500 kHz, SF 11, CR 4/8, sync 0x2B, pre 16
+  (MeshRadio.h modemPresetToParams; LongTurbo CR is 4/8, not 4/5.)
+
+  Channel hashes are computed at boot the same way Meshtastic does
+  (Channels.cpp generateHash): xorHash(channel name) XOR xorHash(default
+  PSK). Expected results, verified by hand 2026-12-02:
+    LongFast  0x08     LongTurbo 0x76
+  If the boot log shows anything else, the name/PSK constants are wrong
+  and no packet will ever validate — fix them before trusting a quiet
+  sniffer.
+
+  Board facts (from the Nov 2026 T-LoRa Dual work):
+  - Shared SPI: SCK 25, MOSI 32, MISO 33.
+  - Radio 1: CS 27, IRQ 37, RST 26, BUSY 36, FEM TX 14 / RX 10.
+  - Radio 2: CS 13, IRQ 34, RST 21, BUSY 39, FEM TX 15 / RX 9.
+  - GPIO 9 (RX2 FEM) is a flash pin and is NEVER driven.
+  - RadioLib begin() defaults to the LDO regulator; this board has no
+    DC-DC inductor, so setRegulatorDCDC() must never be called (that
+    was the original TX-failure root cause — see MeshCore
+    CustomLR1121.h). LDO is forced explicitly below as a belt-and-braces
+    check that the call exists; if it ever fails to compile, plain
+    begin() is already LDO.
+  - TCXO 1.6 V (proven on this board).
+
+  Serial commands (115200 baud):
+    1  listen on Radio 1 / LongFast only
+    2  listen on Radio 2 / LongTurbo only
+    b  listen on both radios
+    s  print counters now
+    c  clear the seen-table (test aid: next sighting is NEW again)
+    a  toggle ANSI colour in the serial output (OFF by default;
+       enable it in a colour-capable terminal like PuTTY)
+    r  toggle ALL forwarding (bridge + repeat) on/off (on by default)
+    w  set the WiFi credentials for the dashboard (stored in NVS)
+    h  print this help
+
+  Flash like the other bench sketches: hold BOOT, power up, upload,
+  power-cycle without BOOT. Antennas on before power, always.
+*/
+
+#include <Arduino.h>
+#include <Adafruit_NeoPixel.h>
+#include <RadioLib.h>
+#include <SPI.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <ESPmDNS.h>
+#include "mbedtls/aes.h"
+#include <time.h>
+#include "esp_random.h"
+
+// ---- Pins ---------------------------------------------------------------
+#define LORA_SCK 25
+#define LORA_MOSI 32
+#define LORA_MISO 33
+
+#define R1_CS 27
+#define R1_IRQ 37
+#define R1_RST 26
+#define R1_BUSY 36
+
+#define R2_CS 13
+#define R2_IRQ 34
+#define R2_RST 21
+#define R2_BUSY 39
+
+#define SW1_TX 14
+#define SW1_RX 10
+#define SW2_TX 15
+// SW2_RX is GPIO 9 — flash pin, never driven. Radio 2 receives fine
+// without it (proven by the Nov 28 gating test).
+
+#define LED_PIN 5  // WS2812 NeoPixel status LED
+
+// Firmware revision. Scheme (project README): minor number = stage
+// (A=0.1, B=0.2, C=0.3, D=0.4, E=0.5; 1.0.0 = full bridge), patch
+// bumps per build handed to Chad. Release bins are named
+// multipass-stage-<x>-v<rev>.bin.
+#define FW_REV "0.6.0"
+
+// ---- Meshtastic protocol constants (SPEC.md §2) -------------------------
+// Default public-channel PSK (Meshtastic Channels.h `defaultpsk`).
+static const uint8_t kDefaultPsk[16] = {
+    0xd4, 0xf1, 0xbb, 0x3a, 0x20, 0x29, 0x07, 0x59,
+    0xf0, 0xbc, 0xff, 0xab, 0xcf, 0x4e, 0x69, 0x01};
+static const char *kNameLF = "LongFast";
+static const char *kNameLT = "LongTurbo";
+
+// Meshtastic Channels.cpp xorHash: plain byte-wise XOR.
+static uint8_t xorHash(const uint8_t *p, size_t len)
+{
+  uint8_t code = 0;
+  for (size_t i = 0; i < len; i++)
+    code ^= p[i];
+  return code;
+}
+
+static uint8_t channelHash(const char *name)
+{
+  return xorHash((const uint8_t *)name, strlen(name)) ^
+         xorHash(kDefaultPsk, sizeof(kDefaultPsk));
+}
+
+// ---- Per-side config -----------------------------------------------------
+struct SideConfig {
+  const char *label;    // "R1" / "R2"
+  const char *preset;   // channel name, e.g. "LongFast"
+  float freqMHz;
+  float bwKhz;
+  uint8_t sf;
+  uint8_t cr;           // coding rate denominator: 5 => 4/5, 8 => 4/8
+  uint8_t hash;         // computed at boot from the preset name
+  uint8_t presetId = 0;
+  int8_t txPower = 22;  // dBm; HP PA is forced at init (only routed PA)
+  bool rxBoost = false; // RX boosted gain mode
+};
+
+static SideConfig kSideLF = {"R1", kNameLF, 906.875f, 250.0f, 11, 5, 0, 0, 22, false};
+static SideConfig kSideLT = {"R2", kNameLT, 908.750f, 500.0f, 11, 8, 0, 1, 22, false};
+
+// ---- Meshtastic modem presets (SPEC §7 settings) ---------------------------
+// Names, bandwidths, SF and CR are Meshtastic 2.8.3's own table
+// (MeshRadio.h modemPresetToParams, DisplayFormatters.cpp names —
+// note LONG_MODERATE's channel name really is "LongMod").
+// VERY_LONG_SLOW is excluded: in 2.8.3 it has neither a channel name
+// nor parameters of its own. Frequency slots follow RadioInterface:
+// numSlots = round(26 MHz / slotWidth), slot = djb2(name) % numSlots,
+// freq = 902 + BW/2000 + slot * slotWidth (US region, spacing and
+// padding 0). Verified: LongFast -> 906.875, LongTurbo -> 908.750.
+struct PresetDef {
+  const char *name;
+  float bwKhz;
+  uint8_t sf;
+  uint8_t cr;
+};
+static const PresetDef kPresets[] = {
+    {"LongFast", 250.0f, 11, 5},   {"LongTurbo", 500.0f, 11, 8},
+    {"LongMod", 125.0f, 11, 8},    {"LongSlow", 125.0f, 12, 8},
+    {"MediumFast", 250.0f, 9, 5},  {"MediumSlow", 250.0f, 10, 5},
+    {"MediumTurbo", 500.0f, 9, 5}, {"ShortFast", 250.0f, 7, 5},
+    {"ShortSlow", 250.0f, 8, 5},   {"ShortTurbo", 500.0f, 7, 5},
+    {"LiteFast", 125.0f, 9, 5},    {"LiteSlow", 125.0f, 10, 5},
+    {"NarrowFast", 62.5f, 7, 6},   {"NarrowSlow", 62.5f, 8, 6},
+    {"TinyFast", 15.6f, 7, 5},     {"TinySlow", 15.6f, 8, 6},
+};
+#define NUM_PRESETS 16
+#define PRESET_LF 0
+#define PRESET_LT 1
+
+static uint32_t djb2Hash(const char *s)
+{
+  uint32_t h = 5381;
+  while (*s)
+    h = ((h << 5) + h) + (uint8_t)*s++;
+  return h;
+}
+
+static float presetFreqMHz(uint8_t idx)
+{
+  const PresetDef &P = kPresets[idx];
+  float slotWidth = P.bwKhz / 1000.0f;  // MHz; US spacing/padding are 0
+  uint32_t slots = (uint32_t)lroundf(26.0f / slotWidth);
+  uint32_t slot0 = djb2Hash(P.name) % slots;
+  return 902.0f + P.bwKhz / 2000.0f + slot0 * slotWidth;
+}
+
+static void applyPreset(SideConfig &cfg, uint8_t presetId)
+{
+  const PresetDef &P = kPresets[presetId];
+  cfg.presetId = presetId;
+  cfg.preset = P.name;
+  cfg.freqMHz = presetFreqMHz(presetId);
+  cfg.bwKhz = P.bwKhz;
+  cfg.sf = P.sf;
+  cfg.cr = P.cr;
+  cfg.hash = channelHash(P.name);
+}
+
+// ---- Radios --------------------------------------------------------------
+SPIClass radioSPI(VSPI);
+LR1121 radio1 = new Module(R1_CS, R1_IRQ, R1_RST, R1_BUSY, radioSPI);
+LR1121 radio2 = new Module(R2_CS, R2_IRQ, R2_RST, R2_BUSY, radioSPI);
+
+volatile bool flag1 = false;
+volatile bool flag2 = false;
+
+#if defined(ESP8266) || defined(ESP32)
+ICACHE_RAM_ATTR
+#endif
+void onRx1(void) { flag1 = true; }
+#if defined(ESP8266) || defined(ESP32)
+ICACHE_RAM_ATTR
+#endif
+void onRx2(void) { flag2 = true; }
+
+// ---- Counters ------------------------------------------------------------
+struct Counters {
+  uint32_t rx = 0;        // packets read (any hash)
+  uint32_t valid = 0;     // channel hash matched this side
+  uint32_t newPkt = 0;    // valid + first sighting in the seen-table
+  uint32_t dup = 0;       // valid + already in the seen-table
+  uint32_t hashMiss = 0;  // heard, wrong channel hash
+  uint32_t crcFail = 0;
+  uint32_t hop0 = 0;      // valid packets already at hop limit 0
+  uint32_t tooShort = 0;  // < 17 bytes, no header to parse
+  uint32_t txRepeat = 0;      // transmissions made on this side
+  uint32_t txBridge = 0;      // of those, cross-side bridges (subset)
+  uint32_t txSuppressed = 0;  // queued repeats cancelled: heard again
+  uint32_t txBusy = 0;        // forwards skipped: TX queue was full
+  uint32_t txGuard = 0;       // transmissions dropped by an airtime cap
+  uint32_t txDefer = 0;       // TX starts deferred: target side busy RX
+};
+static Counters c1, c2;
+
+static bool listen1 = true;   // Stage B default: BOTH radios listening
+static bool listen2 = true;
+
+static uint32_t lastStatsMs = 0;
+
+// ---- Seen-table (SPEC.md §5) ---------------------------------------------
+// One table shared by BOTH sides: the key is (from, id) regardless of
+// which radio heard it — that is what will let the bridge proper treat
+// "heard on LongFast" and "heard on LongTurbo" as the same packet.
+// Ring buffer of the last 256 keys; an entry counts as seen for
+// 5 minutes from its first sighting.
+struct SeenEntry {
+  uint32_t from = 0;
+  uint32_t id = 0;
+  uint32_t seenMs = 0;
+  bool used = false;
+};
+static SeenEntry seenTable[256];
+static uint8_t seenHead = 0;      // next insert slot (wraps at 256)
+static uint32_t seenStored = 0;   // entries currently held, max 256
+static const uint32_t kSeenExpiryMs = 5UL * 60UL * 1000UL;
+
+// Returns true if (from, id) was already seen within the expiry window.
+// Otherwise records it as seen now and returns false.
+static bool seenCheckAndInsert(uint32_t from, uint32_t id)
+{
+  uint32_t now = millis();
+  for (int i = 0; i < 256; i++) {
+    if (seenTable[i].used && seenTable[i].from == from &&
+        seenTable[i].id == id &&
+        (uint32_t)(now - seenTable[i].seenMs) < kSeenExpiryMs)
+      return true;
+  }
+  seenTable[seenHead].from = from;
+  seenTable[seenHead].id = id;
+  seenTable[seenHead].seenMs = now;
+  seenTable[seenHead].used = true;
+  seenHead++;  // uint8_t wraps 255 -> 0 on its own
+  if (seenStored < 256)
+    seenStored++;
+  return false;
+}
+
+static void seenClear()
+{
+  for (int i = 0; i < 256; i++)
+    seenTable[i].used = false;
+  seenHead = 0;
+  seenStored = 0;
+}
+
+// ---- Status LED ------------------------------------------------------------
+// Blink language (Chad, 2026-12-02): the blink COUNT names the radio —
+// Radio 1 = 1 blink, Radio 2 = 2 blinks. Colour names the direction:
+// green = received, red = transmitted (red live from Stage C, when
+// Radio 1 repeats). A single white blink
+// at boot proves the LED is alive. Non-blocking: events queue and a
+// small state machine in loop() plays them, so blinking can never
+// stall packet handling.
+static Adafruit_NeoPixel led(1, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+struct LedEvent {
+  uint32_t color;
+  uint8_t blinks;
+};
+static LedEvent ledQueue[4];
+static uint8_t ledQHead = 0;  // next slot to play
+static uint8_t ledQTail = 0;  // next slot to fill
+static bool ledActive = false;
+static bool ledPhaseOn = false;
+static uint8_t ledBlinksLeft = 0;
+static uint32_t ledEventColor = 0;
+static uint32_t ledNextMs = 0;
+static const uint32_t kLedOnMs = 120;
+static const uint32_t kLedOffMs = 120;
+
+static void ledQueueEvent(uint32_t color, uint8_t blinks)
+{
+  uint8_t next = (ledQTail + 1) % 4;
+  if (next == ledQHead)
+    return;  // queue full — a status blink is not worth blocking for
+  ledQueue[ledQTail].color = color;
+  ledQueue[ledQTail].blinks = blinks;
+  ledQTail = next;
+}
+
+// sideNum is 1 or 2; the blink count equals the radio number.
+static void ledEvent(int sideNum, bool isTx)
+{
+  uint32_t color = isTx ? led.Color(255, 0, 0) : led.Color(0, 255, 0);
+  ledQueueEvent(color, (uint8_t)sideNum);
+}
+
+static void ledService()
+{
+  uint32_t now = millis();
+  if (!ledActive) {
+    if (ledQHead == ledQTail)
+      return;  // nothing queued
+    ledEventColor = ledQueue[ledQHead].color;
+    ledBlinksLeft = ledQueue[ledQHead].blinks;
+    ledQHead = (ledQHead + 1) % 4;
+    ledActive = true;
+    ledPhaseOn = true;
+    led.setPixelColor(0, ledEventColor);
+    led.show();
+    ledNextMs = now + kLedOnMs;
+    return;
+  }
+  if ((int32_t)(now - ledNextMs) < 0)
+    return;  // still in the current phase
+  if (ledPhaseOn) {
+    led.clear();
+    led.show();
+    ledPhaseOn = false;
+    ledBlinksLeft--;
+    if (ledBlinksLeft == 0)
+      ledActive = false;
+    else
+      ledNextMs = now + kLedOffMs;
+  } else {
+    led.setPixelColor(0, ledEventColor);
+    led.show();
+    ledPhaseOn = true;
+    ledNextMs = now + kLedOnMs;
+  }
+}
+
+// ---- Serial colour (ANSI) --------------------------------------------------
+// Colour scheme (Chad, 2026-12-02): hue = direction (green family =
+// received, red family = transmitted), intensity = radio (normal =
+// Radio 1, bright = Radio 2). Yellow = not-ours / damaged (hash miss,
+// CRC fail). OFF by default — Chad's miniterm console renders the
+// codes raw; 'a' turns colour on for terminals like PuTTY.
+static bool colorOn = false;
+static const char *kColR1Rx = "\033[32m";   // green
+static const char *kColR2Rx = "\033[92m";   // bright green
+static const char *kColR1Tx = "\033[31m";   // red (Stage C)
+static const char *kColR2Tx = "\033[91m";   // bright red (Stage C)
+static const char *kColWarn = "\033[33m";   // yellow
+static const char *kColOff = "\033[0m";
+
+static void colStart(const char *code)
+{
+  if (colorOn)
+    Serial.print(code);
+}
+static void colEnd()
+{
+  if (colorOn)
+    Serial.print(kColOff);
+}
+
+// ---- Helpers -------------------------------------------------------------
+static void printHex32(uint32_t v)
+{
+  char buf[9];
+  snprintf(buf, sizeof(buf), "%08x", v);
+  Serial.print(buf);
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+  return ((uint32_t)p[0]) | ((uint32_t)p[1] << 8) |
+         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int txQueueDepth();  // defined with the TX queue, below
+
+static void printStats()
+{
+  Serial.println(F("--- counters ---"));
+  Serial.print(F("R1 LongFast : rx="));
+  Serial.print(c1.rx);
+  Serial.print(F(" valid="));
+  Serial.print(c1.valid);
+  Serial.print(F(" new="));
+  Serial.print(c1.newPkt);
+  Serial.print(F(" dup="));
+  Serial.print(c1.dup);
+  Serial.print(F(" tx="));
+  Serial.print(c1.txRepeat);
+  Serial.print(F(" br="));
+  Serial.print(c1.txBridge);
+  Serial.print(F(" txSupp="));
+  Serial.print(c1.txSuppressed);
+  Serial.print(F(" txBusy="));
+  Serial.print(c1.txBusy);
+  Serial.print(F(" guard="));
+  Serial.print(c1.txGuard);
+  Serial.print(F(" hashMiss="));
+  Serial.print(c1.hashMiss);
+  Serial.print(F(" crcFail="));
+  Serial.print(c1.crcFail);
+  Serial.print(F(" hop0="));
+  Serial.print(c1.hop0);
+  Serial.print(F(" short="));
+  Serial.println(c1.tooShort);
+  Serial.print(F("R2 LongTurbo: rx="));
+  Serial.print(c2.rx);
+  Serial.print(F(" valid="));
+  Serial.print(c2.valid);
+  Serial.print(F(" new="));
+  Serial.print(c2.newPkt);
+  Serial.print(F(" dup="));
+  Serial.print(c2.dup);
+  Serial.print(F(" tx="));
+  Serial.print(c2.txRepeat);
+  Serial.print(F(" br="));
+  Serial.print(c2.txBridge);
+  Serial.print(F(" txSupp="));
+  Serial.print(c2.txSuppressed);
+  Serial.print(F(" txBusy="));
+  Serial.print(c2.txBusy);
+  Serial.print(F(" guard="));
+  Serial.print(c2.txGuard);
+  Serial.print(F(" hashMiss="));
+  Serial.print(c2.hashMiss);
+  Serial.print(F(" crcFail="));
+  Serial.print(c2.crcFail);
+  Serial.print(F(" hop0="));
+  Serial.print(c2.hop0);
+  Serial.print(F(" short="));
+  Serial.println(c2.tooShort);
+  Serial.print(F("seen-table: "));
+  Serial.print(seenStored);
+  Serial.println(F("/256 entries held"));
+  Serial.print(F("tx-queue: "));
+  Serial.print(txQueueDepth());
+  Serial.println(F("/6 jobs held"));
+  Serial.print(F("radios: R1 "));
+  Serial.print(kSideLF.preset);
+  Serial.print(F(" @ "));
+  Serial.print(kSideLF.txPower);
+  Serial.print(F(" dBm, R2 "));
+  Serial.print(kSideLT.preset);
+  Serial.print(F(" @ "));
+  Serial.print(kSideLT.txPower);
+  Serial.println(F(" dBm (web settings: 4-digit code)"));
+}
+
+static void printHelp()
+{
+  Serial.println(F("commands: 1 = R1 only, 2 = R2 only, "
+                   "b = both, s = stats, c = clear seen-table, "
+                   "a = ANSI colour on/off, r = forwarding on/off, "
+                   "w = set WiFi credentials, "
+                   "p = reset web settings code to 1234, h = help"));
+}
+
+// FEM switches. Radio 1 drives both its TX and RX lines; Radio 2's
+// RX line is GPIO 9 (a flash pin) and is never driven — TX line only.
+static void femRx1() { digitalWrite(SW1_TX, LOW); digitalWrite(SW1_RX, HIGH); }
+static void femTx1() { digitalWrite(SW1_RX, LOW); digitalWrite(SW1_TX, HIGH); }
+static void femRx2() { digitalWrite(SW2_TX, LOW); /* GPIO 9 untouched */ }
+static void femTx2() { digitalWrite(SW2_TX, HIGH); /* GPIO 9 untouched */ }
+
+static bool beginRadio(LR1121 &radio, const SideConfig &cfg, const char *name)
+{
+  // TCXO reference voltage on DIO3. The field is a plain float in
+  // RadioLib 7.x and already defaults to 1.6 V; set explicitly so a
+  // future default change can never silently break this board.
+  radio.tcxoVoltage = 1.6f;
+  Serial.print(name);
+  Serial.print(F(" init ... "));
+  ConfigLoRa_t config;
+  config.frequency = cfg.freqMHz;  // float MHz in RadioLib 7.x
+  config.bandwidth = cfg.bwKhz;
+  config.spreadingFactor = cfg.sf;
+  config.codingRate = cfg.cr;
+  config.syncWord = 0x2B;
+  config.power = cfg.txPower;
+  config.preambleLength = 16;
+  int state = radio.begin(config);
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.print(F("begin FAILED, code "));
+    Serial.println(state);
+    return false;
+  }
+  // LDO regulator: the board has no DC-DC inductor. begin() already
+  // defaults to LDO; force it explicitly so a library change can never
+  // silently reintroduce the -705 TX wedge.
+  state = radio.setRegulatorLDO();
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.print(F("setRegulatorLDO FAILED, code "));
+    Serial.println(state);
+    return false;
+  }
+  state = radio.setOutputPower(cfg.txPower, true);  // force HP PA
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.print(F("setOutputPower FAILED, code "));
+    Serial.println(state);
+    return false;
+  }
+  state = radio.setRxBoostedGainMode(cfg.rxBoost);
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.print(F("setRxBoostedGainMode FAILED, code "));
+    Serial.println(state);
+  }
+  // Meshtastic packets use explicit header + CRC-16; begin() already
+  // enables CRC-16 (LR11x0::begin calls setCRC(2)), so nothing more
+  // is needed here — this comment is the record of that check.
+  Serial.println(F("ok"));
+  return true;
+}
+
+static void startRx(LR1121 &radio, void (*femRx)(), const char *name)
+{
+  femRx();
+  int state = radio.startReceive();
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.print(name);
+    Serial.print(F(" startReceive FAILED, code "));
+    Serial.println(state);
+  }
+}
+
+// ---- Forwarding (Stage D, SPEC §4) -----------------------------------------
+// One serialised TX queue for both radios (never transmit on both at
+// once). Each first sighting queues two jobs: the cross-side bridge
+// (due first) and the same-side repeat. Only repeats can be
+// suppressed; bridges always fire unless an airtime cap drops them.
+#define KIND_REPEAT 0
+#define KIND_BRIDGE 1
+#define KIND_ORIGIN 2
+// The station's own node number (its old Meshtastic identity).
+#define STATION_NODE_NUM 0xdc47b6d9UL
+struct TxJob {
+  bool active = false;
+  uint8_t target = 0;  // radio to transmit on: 1 or 2
+  uint8_t kind = 0;    // KIND_REPEAT or KIND_BRIDGE
+  uint8_t buf[256];
+  size_t len = 0;
+  uint32_t from = 0;
+  uint32_t id = 0;
+  uint32_t dueMs = 0;
+  uint8_t hopAfter = 0;  // hop_limit after decrement, for the TX log
+  uint8_t deferCount = 0;
+};
+static TxJob txQueue[6];
+static bool forwardOn = true;
+
+static int txQueueDepth()
+{
+  int n = 0;
+  for (int i = 0; i < 6; i++)
+    if (txQueue[i].active)
+      n++;
+  return n;
+}
+
+// Airtime guards (SPEC §4.7): per-side rolling TX-duty cap of
+// DUTY_CAP_MS per rolling minute (~10%), plus a per-direction bridge
+// rate limit. Bookkeeping rings hold the last 24 transmissions.
+#define DUTY_CAP_MS 6000
+#define BRIDGE_RATE_MAX 20
+struct TxStamp {
+  uint32_t atMs;
+  uint16_t airMs;
+};
+static TxStamp txAirLog[2][24];    // per side: [0] = R1, [1] = R2
+static uint8_t txAirHead[2] = {0, 0};
+static uint32_t bridgeLog[2][24];  // per direction: [0] = LF->LT, [1] = LT->LF
+static uint8_t bridgeHead[2] = {0, 0};
+
+static uint32_t airtimeUsedMs(int sideIdx, uint32_t now)
+{
+  uint32_t sum = 0;
+  for (int i = 0; i < 24; i++)
+    if (txAirLog[sideIdx][i].atMs != 0 &&
+        now - txAirLog[sideIdx][i].atMs < 60000)
+      sum += txAirLog[sideIdx][i].airMs;
+  return sum;
+}
+
+static int bridgeCountLastMinute(int dirIdx, uint32_t now)
+{
+  int n = 0;
+  for (int i = 0; i < 24; i++)
+    if (bridgeLog[dirIdx][i] != 0 && now - bridgeLog[dirIdx][i] < 60000)
+      n++;
+  return n;
+}
+
+// Queue one transmission. rewriteHash == 0 leaves the channel byte
+// untouched (same-side repeat); otherwise the byte is set to the
+// target side's hash (cross-side bridge). Hop is decremented here;
+// every other bit and byte passes through untouched.
+static void enqueueTx(int target, uint8_t kind, const uint8_t *buf,
+                      size_t len, uint32_t from, uint32_t id,
+                      uint8_t flags, uint8_t hopLimit,
+                      uint8_t rewriteHash, uint32_t delayMs)
+{
+  if (!forwardOn)
+    return;
+  Counters &tcnt = (target == 1) ? c1 : c2;
+  for (int i = 0; i < 6; i++) {
+    if (txQueue[i].active)
+      continue;
+    TxJob &job = txQueue[i];
+    memcpy(job.buf, buf, len);
+    job.buf[12] = (uint8_t)((flags & ~0x07) | ((hopLimit - 1) & 0x07));
+    if (rewriteHash != 0)
+      job.buf[13] = rewriteHash;
+    job.len = len;
+    job.from = from;
+    job.id = id;
+    job.target = (uint8_t)target;
+    job.kind = kind;
+    job.hopAfter = (uint8_t)(hopLimit - 1);
+    job.dueMs = millis() + delayMs;
+    job.deferCount = 0;
+    job.active = true;
+    return;
+  }
+  tcnt.txBusy++;  // queue full — this forward is skipped
+}
+
+// Queue a packet built by the station itself (web messaging):
+// the buffer is transmitted exactly as built - no hop decrement,
+// no hash rewrite (both were baked in at build time).
+static bool enqueueRaw(int target, const uint8_t *buf, size_t len,
+                       uint32_t from, uint32_t id, uint32_t delayMs)
+{
+  Counters &tcnt = (target == 1) ? c1 : c2;
+  for (int i = 0; i < 6; i++) {
+    if (txQueue[i].active)
+      continue;
+    TxJob &job = txQueue[i];
+    memcpy(job.buf, buf, len);
+    job.len = len;
+    job.from = from;
+    job.id = id;
+    job.target = (uint8_t)target;
+    job.kind = KIND_ORIGIN;
+    job.hopAfter = (uint8_t)(buf[12] & 0x07);
+    job.dueMs = millis() + delayMs;
+    job.deferCount = 0;
+    job.active = true;
+    return true;
+  }
+  tcnt.txBusy++;  // queue full
+  return false;
+}
+
+// Suppression (SPEC §4.5): a packet re-heard on a side cancels that
+// side's still-queued REPEAT of it. Bridges are never cancelled.
+static void cancelRepeatFor(int sideNum, uint32_t from, uint32_t id)
+{
+  for (int i = 0; i < 6; i++) {
+    TxJob &job = txQueue[i];
+    if (job.active && job.kind == KIND_REPEAT && job.target == sideNum &&
+        job.from == from && job.id == id) {
+      job.active = false;
+      Counters &cnt = (sideNum == 1) ? c1 : c2;
+      cnt.txSuppressed++;
+      Serial.print(sideNum == 1 ? F("R1") : F("R2"));
+      Serial.print(F(" repeat suppressed for id=0x"));
+      printHex32(id);
+      Serial.println(F(" (heard again first — another repeater won)"));
+      return;
+    }
+  }
+}
+
+static void clearQueueFor(int target)
+{
+  for (int i = 0; i < 6; i++)
+    if (txQueue[i].target == target)
+      txQueue[i].active = false;
+}
+
+static void clearQueue()
+{
+  for (int i = 0; i < 6; i++)
+    txQueue[i].active = false;
+}
+
+// Fire one queued transmission on its target radio: airtime guards
+// first, then a blocking transmit (a LongFast packet is ~1 s of
+// airtime; the other radio's packets arriving meanwhile wait safely
+// in its FIFO), then straight back to receive with the IRQ state
+// cleaned — the phantom-empty-reception fix from 0.3.1, generalised.
+static void fireTx(TxJob &job)
+{
+  LR1121 &radio = (job.target == 1) ? radio1 : radio2;
+  Counters &cnt = (job.target == 1) ? c1 : c2;
+  const char *side = (job.target == 1) ? "R1" : "R2";
+  int dirIdx = (job.target == 2) ? 0 : 1;  // LF->LT : LT->LF
+  uint32_t now = millis();
+  uint32_t airMs = (uint32_t)(radio.getTimeOnAir(job.len) / 1000);
+
+  // Duty cap: this side's rolling-minute TX airtime budget.
+  if (airtimeUsedMs(job.target - 1, now) + airMs > DUTY_CAP_MS) {
+    job.active = false;
+    cnt.txGuard++;
+    Serial.print(side);
+    Serial.println(F(" TX dropped (duty guard)"));
+    return;
+  }
+  // Bridge rate limit, per direction.
+  if (job.kind == KIND_BRIDGE &&
+      bridgeCountLastMinute(dirIdx, now) >= BRIDGE_RATE_MAX) {
+    job.active = false;
+    cnt.txGuard++;
+    Serial.print(side);
+    Serial.println(F(" bridge dropped (rate guard)"));
+    return;
+  }
+
+  job.active = false;
+  if (job.target == 1)
+    femTx1();
+  else
+    femTx2();
+  int state = radio.transmit(job.buf, job.len);
+  if (job.target == 1)
+    femRx1();
+  else
+    femRx2();
+  radio.clearIrqFlags(RADIOLIB_LR11X0_IRQ_ALL);
+  radio.setIrqAction(job.target == 1 ? onRx1 : onRx2);
+  if (job.target == 1)
+    flag1 = false;
+  else
+    flag2 = false;
+  radio.startReceive();
+  if (state != RADIOLIB_ERR_NONE) {
+    Serial.print(side);
+    Serial.print(F(" TX FAILED, code "));
+    Serial.println(state);
+    return;
+  }
+  cnt.txRepeat++;
+  if (job.kind == KIND_BRIDGE) {
+    cnt.txBridge++;
+    bridgeLog[dirIdx][bridgeHead[dirIdx]] = now;
+    bridgeHead[dirIdx] = (bridgeHead[dirIdx] + 1) % 24;
+  }
+  TxStamp &stamp = txAirLog[job.target - 1][txAirHead[job.target - 1]];
+  stamp.atMs = now;
+  stamp.airMs = (uint16_t)airMs;
+  txAirHead[job.target - 1] = (txAirHead[job.target - 1] + 1) % 24;
+  ledEvent(job.target, true);  // red blink(s): this radio transmitted
+  colStart(job.target == 1 ? kColR1Tx : kColR2Tx);
+  Serial.print(side);
+  Serial.print(job.kind == KIND_BRIDGE ? F(" TX bridge ")
+                   : job.kind == KIND_ORIGIN ? F(" TX origin ")
+                                             : F(" TX repeat "));
+  Serial.print(F("from=0x"));
+  printHex32(job.from);
+  Serial.print(F(" id=0x"));
+  printHex32(job.id);
+  Serial.print(F(" hop="));
+  Serial.print(job.hopAfter);
+  Serial.print(F(" len="));
+  Serial.print(job.len);
+  colEnd();
+  Serial.println();
+}
+
+// Service the TX queue: fire the earliest-due job, one per call.
+// Before firing, listen on the target side (SPEC §4.6): if a
+// preamble is being received there, defer briefly and retry; after
+// ~4 s of continuous deferral, transmit anyway.
+static void serviceTxQueue()
+{
+  TxJob *best = nullptr;
+  for (int i = 0; i < 6; i++) {
+    if (!txQueue[i].active)
+      continue;
+    if ((int32_t)(millis() - txQueue[i].dueMs) < 0)
+      continue;
+    if (best == nullptr || (int32_t)(txQueue[i].dueMs - best->dueMs) < 0)
+      best = &txQueue[i];
+  }
+  if (best == nullptr)
+    return;
+  LR1121 &radio = (best->target == 1) ? radio1 : radio2;
+  Counters &cnt = (best->target == 1) ? c1 : c2;
+  if (best->deferCount < 26 &&
+      (radio.getIrqFlags() & RADIOLIB_LR11X0_IRQ_PREAMBLE_DETECTED)) {
+    best->deferCount++;
+    best->dueMs = millis() + 150;
+    cnt.txDefer++;
+    return;
+  }
+  fireTx(*best);
+}
+
+
+// ---------------- Traffic log + payload decode (Stage E web UI) -----------
+// The dashboard terminal shows decoded channel traffic. Both public
+// channels use Meshtastic's published default key, so payloads decrypt
+// with AES-CTR exactly as a stock node does it (nonce = packet id
+// (u64 LE) || from (u32 LE) || zero; only the counter's low 32 bits
+// advance, which matches mbedTLS CTR at our packet sizes). Only first
+// sightings (NEW) are logged. PKI-encrypted DMs and AEAD channels do
+// not decode and are skipped silently.
+
+// (kDefaultPsk is defined with the channel constants near the top.)
+
+#define LOG_LINES 36
+#define LOG_WIDTH 168
+static char logRing[LOG_LINES][LOG_WIDTH];
+static uint8_t logHead = 0;
+static uint32_t logSeq = 0;
+
+struct NodeName { uint32_t num; char name[40]; };
+static NodeName nodeNames[16];
+static uint8_t nodeNameNext = 0;
+
+static String clockStamp()
+{
+  time_t now = time(nullptr);
+  if (now > 1760000000) {  // NTP-synced (past ~Oct 2025)
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    char b[12];
+    snprintf(b, sizeof(b), "%02d:%02d:%02d", tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    return String(b);
+  }
+  uint32_t s = millis() / 1000;
+  char b[16];
+  snprintf(b, sizeof(b), "+%u:%02u:%02u", (unsigned)(s / 3600),
+           (unsigned)((s / 60) % 60), (unsigned)(s % 60));
+  return String(b);
+}
+
+static void logPush(const String &line)
+{
+  strncpy(logRing[logHead], line.c_str(), LOG_WIDTH - 1);
+  logRing[logHead][LOG_WIDTH - 1] = 0;
+  logHead = (logHead + 1) % LOG_LINES;
+  logSeq++;
+}
+
+static const char *nameOf(uint32_t num)
+{
+  for (auto &n : nodeNames)
+    if (n.num == num && n.name[0]) return n.name;
+  return nullptr;
+}
+
+static void rememberName(uint32_t num, const char *name)
+{
+  if (!name || !*name) return;
+  for (auto &n : nodeNames)
+    if (n.num == num) {
+      strncpy(n.name, name, sizeof(n.name) - 1);
+      n.name[sizeof(n.name) - 1] = 0;
+      return;
+    }
+  NodeName &n = nodeNames[nodeNameNext];
+  nodeNameNext = (nodeNameNext + 1) % 16;
+  n.num = num;
+  strncpy(n.name, name, sizeof(n.name) - 1);
+  n.name[sizeof(n.name) - 1] = 0;
+}
+
+// Scrub control characters so a payload can't break the log framing;
+// printable and UTF-8 bytes pass through untouched.
+static void scrub(char *dst, size_t dstCap, const uint8_t *src, size_t n)
+{
+  size_t w = 0;
+  for (size_t i = 0; i < n && w < dstCap - 1; i++) {
+    uint8_t c = src[i];
+    dst[w++] = (c < 0x20 || c == 0x7f) ? '.' : (char)c;
+  }
+  dst[w] = 0;
+}
+
+static bool pbVarint(const uint8_t *&p, const uint8_t *end, uint64_t &v)
+{
+  v = 0;
+  int shift = 0;
+  while (p < end && shift < 64) {
+    uint8_t b = *p++;
+    v |= (uint64_t)(b & 0x7f) << shift;
+    if (!(b & 0x80)) return true;
+    shift += 7;
+  }
+  return false;
+}
+
+static bool pbSkip(const uint8_t *&p, const uint8_t *end, uint32_t wire)
+{
+  uint64_t v;
+  switch (wire) {
+    case 0: return pbVarint(p, end, v);
+    case 1: if (end - p < 8) return false; p += 8; return true;
+    case 5: if (end - p < 4) return false; p += 4; return true;
+    case 2:
+      if (!pbVarint(p, end, v) || (uint64_t)(end - p) < v) return false;
+      p += (size_t)v;
+      return true;
+  }
+  return false;
+}
+
+// Decrypt + decode one first-sighting packet payload and log a
+// terminal line for the app types worth showing. Silent on failure.
+static void decodeAndLog(const char *sideTag, uint32_t from, uint32_t to,
+                         uint32_t id, const uint8_t *enc, size_t encLen)
+{
+  if (encLen < 4 || encLen > 240) return;
+  uint8_t plain[244];
+  uint8_t nonce[16] = {0};
+  memcpy(nonce, &id, 4);        // packet id as u64 LE (top half zero)
+  memcpy(nonce + 8, &from, 4);  // from node; counter bytes stay zero
+  uint8_t streamBlock[16] = {0};
+  size_t ncOff = 0;
+  mbedtls_aes_context aes;
+  mbedtls_aes_init(&aes);
+  mbedtls_aes_setkey_enc(&aes, kDefaultPsk, 128);
+  mbedtls_aes_crypt_ctr(&aes, encLen, &ncOff, nonce, streamBlock, enc, plain);
+  mbedtls_aes_free(&aes);
+
+  // meshtastic.Data: field 1 = portnum (varint), field 2 = payload.
+  uint32_t portnum = 0;
+  const uint8_t *payload = nullptr;
+  size_t payloadLen = 0;
+  const uint8_t *p = plain, *end = plain + encLen;
+  bool sawPort = false;
+  while (p < end) {
+    uint64_t tag;
+    if (!pbVarint(p, end, tag)) return;
+    uint32_t field = (uint32_t)(tag >> 3), wire = (uint32_t)(tag & 7);
+    if (field == 1 && wire == 0) {
+      uint64_t v;
+      if (!pbVarint(p, end, v)) return;
+      portnum = (uint32_t)v;
+      sawPort = true;
+    } else if (field == 2 && wire == 2) {
+      uint64_t v;
+      if (!pbVarint(p, end, v) || (uint64_t)(end - p) < v) return;
+      payload = p;
+      payloadLen = (size_t)v;
+      p += (size_t)v;
+    } else if (!pbSkip(p, end, wire)) return;
+  }
+  if (!sawPort || portnum == 0 || portnum > 511 || !payload) return;
+
+  char who[64];
+  const char *nm = nameOf(from);
+  if (nm) snprintf(who, sizeof(who), "%s (!%08x)", nm, (unsigned)from);
+  else snprintf(who, sizeof(who), "!%08x", (unsigned)from);
+  String head = clockStamp() + " " + sideTag + " " + who;
+
+  if (portnum == 1) {  // TEXT_MESSAGE_APP
+    char text[120];
+    scrub(text, sizeof(text), payload, payloadLen);
+    String line = head;
+    if (to != 0xFFFFFFFFu) {
+      char d[20];
+      snprintf(d, sizeof(d), " -> !%08x", (unsigned)to);
+      line += d;
+    }
+    line += ": ";
+    line += text;
+    logPush(line);
+  } else if (portnum == 4) {  // NODEINFO_APP: User {1 id, 2 long, 3 short}
+    char lname[48] = "", sname[24] = "";
+    const uint8_t *q = payload, *qend = payload + payloadLen;
+    while (q < qend) {
+      uint64_t tag;
+      if (!pbVarint(q, qend, tag)) break;
+      uint32_t field = (uint32_t)(tag >> 3), wire = (uint32_t)(tag & 7);
+      if ((field == 2 || field == 3) && wire == 2) {
+        uint64_t v;
+        if (!pbVarint(q, qend, v) || (uint64_t)(qend - q) < v) break;
+        if (field == 2) scrub(lname, sizeof(lname), q, (size_t)v);
+        else scrub(sname, sizeof(sname), q, (size_t)v);
+        q += (size_t)v;
+      } else if (!pbSkip(q, qend, wire)) break;
+    }
+    const char *best = lname[0] ? lname : sname;
+    if (best[0]) {
+      rememberName(from, best);
+      logPush(head + " announced as \"" + best + "\"");
+    }
+  } else if (portnum == 3) {  // POSITION_APP: 1 lat_i, 2 lon_i (sfixed32)
+    int32_t lat = 0, lon = 0;
+    const uint8_t *q = payload, *qend = payload + payloadLen;
+    while (q < qend) {
+      uint64_t tag;
+      if (!pbVarint(q, qend, tag)) break;
+      uint32_t field = (uint32_t)(tag >> 3), wire = (uint32_t)(tag & 7);
+      if ((field == 1 || field == 2) && wire == 5 && qend - q >= 4) {
+        int32_t v;
+        memcpy(&v, q, 4);
+        if (field == 1) lat = v; else lon = v;
+        q += 4;
+      } else if (!pbSkip(q, qend, wire)) break;
+    }
+    if (lat || lon) {
+      char coords[56];
+      snprintf(coords, sizeof(coords), " position %.5f, %.5f",
+               lat / 1e7, lon / 1e7);
+      logPush(head + coords);
+    } else {
+      logPush(head + " position update");
+    }
+  } else {
+    const char *app = nullptr;
+    switch (portnum) {
+      case 5: app = "routing"; break;
+      case 67: app = "telemetry"; break;
+      case 70: app = "traceroute"; break;
+      case 71: app = "neighbor info"; break;
+      default: break;
+    }
+    if (app) {
+      logPush(head + " sent " + app);
+    } else {
+      char b[28];
+      snprintf(b, sizeof(b), " sent app #%u", (unsigned)portnum);
+      logPush(head + b);
+    }
+  }
+}
+
+// ---- Stage E: WiFi dashboard (SPEC §7) --------------------------------------
+// Credentials are runtime-set only (serial 'w'), stored in NVS —
+// never compiled in. The dashboard is READ-ONLY: no settings can be
+// changed over HTTP in this stage.
+static WebServer webServer(80);
+static Preferences prefs;
+static String wifiSsid, wifiPass;
+static bool webRunning = false;
+static bool webRoutesSet = false;
+static uint32_t lastWifiTryMs = 0;
+static float noiseFloor1 = 0.0f;  // dBm EMA, 0 = no sample yet
+static float noiseFloor2 = 0.0f;
+static uint32_t lastNoiseMs = 0;
+
+// ---- Station settings (NVS) + web auth --------------------------------------
+// Stats are open on the LAN; changing settings needs a 4-digit code.
+// The code lives in NVS ("setpin", default 1234), can be changed from
+// the settings page, and can be reset from serial with 'p'. A correct
+// code earns a RAM-only session cookie; five wrong tries lock
+// unlocking out for a minute. Nothing here is reachable off-LAN.
+static uint8_t setPreset1 = PRESET_LF, setPreset2 = PRESET_LT;
+static int8_t setTxPwr1 = 22, setTxPwr2 = 22;
+static bool setRxBoost1 = false, setRxBoost2 = false;
+static String settingsPin = "1234";
+static String stationLongName = "Multipass Relay";
+static String stationShortName = "MPAS";
+static char sessionToken[20] = "";
+static uint8_t pinFails = 0;
+static uint32_t pinLockoutUntil = 0;
+static uint32_t rebootDueMs = 0;
+
+static int8_t clampPwr(int v) { return v < -9 ? -9 : (v > 22 ? 22 : v); }
+
+static void loadSettings()
+{
+  prefs.begin("multipass", true);
+  setPreset1 = prefs.getUChar("preset1", PRESET_LF);
+  setPreset2 = prefs.getUChar("preset2", PRESET_LT);
+  setTxPwr1 = clampPwr(prefs.getChar("txpwr1", 22));
+  setTxPwr2 = clampPwr(prefs.getChar("txpwr2", 22));
+  setRxBoost1 = prefs.getBool("rxbst1", false);
+  setRxBoost2 = prefs.getBool("rxbst2", false);
+  forwardOn = prefs.getBool("fwd", true);
+  settingsPin = prefs.getString("setpin", "1234");
+  stationLongName = prefs.getString("lname", "Multipass Relay");
+  stationShortName = prefs.getString("sname", "MPAS");
+  prefs.end();
+  if (setPreset1 >= NUM_PRESETS)
+    setPreset1 = PRESET_LF;
+  if (setPreset2 >= NUM_PRESETS || setPreset2 == setPreset1)
+    setPreset2 = (setPreset1 == PRESET_LT) ? PRESET_LF : PRESET_LT;
+  if (settingsPin.length() != 4)
+    settingsPin = "1234";
+  applyPreset(kSideLF, setPreset1);
+  kSideLF.txPower = setTxPwr1;
+  kSideLF.rxBoost = setRxBoost1;
+  applyPreset(kSideLT, setPreset2);
+  kSideLT.txPower = setTxPwr2;
+  kSideLT.rxBoost = setRxBoost2;
+}
+
+static bool settingsAuthed()
+{
+  if (sessionToken[0] == 0)
+    return false;
+  String want = String("mpauth=") + sessionToken;
+  return webServer.header("Cookie").indexOf(want) >= 0;
+}
+
+static void handleUnlock()
+{
+  if ((int32_t)(millis() - pinLockoutUntil) < 0) {
+    webServer.send(200, "application/json",
+                   "{\"ok\":false,\"error\":\"Too many tries - wait a minute.\"}");
+    return;
+  }
+  if (webServer.arg("pin") == settingsPin) {
+    pinFails = 0;
+    if (sessionToken[0] == 0)
+      snprintf(sessionToken, sizeof(sessionToken), "%08x%08x",
+               (unsigned)esp_random(), (unsigned)esp_random());
+    webServer.sendHeader("Set-Cookie",
+                         String("mpauth=") + sessionToken + "; Path=/; HttpOnly");
+    webServer.send(200, "application/json", "{\"ok\":true}");
+  } else {
+    if (++pinFails >= 5) {
+      pinFails = 0;
+      pinLockoutUntil = millis() + 60000;
+    }
+    webServer.send(200, "application/json", "{\"ok\":false,\"error\":\"Wrong code.\"}");
+  }
+}
+
+static void handleLock()
+{
+  sessionToken[0] = 0;
+  webServer.sendHeader("Set-Cookie", "mpauth=; Path=/; Max-Age=0");
+  webServer.send(200, "application/json", "{\"ok\":true}");
+}
+
+static bool allDigits(const String &s)
+{
+  for (size_t i = 0; i < s.length(); i++)
+    if (!isDigit(s[i]))
+      return false;
+  return s.length() > 0;
+}
+
+static void putVarint(uint8_t *&w, uint32_t v)
+{
+  do {
+    uint8_t b = (uint8_t)(v & 0x7F);
+    v >>= 7;
+    if (v)
+      b |= 0x80;
+    *w++ = b;
+  } while (v);
+}
+
+// Build a complete Meshtastic broadcast text packet for one side:
+// 16-byte header (to = broadcast, from = the station, hop 3/3,
+// the side's channel hash) + AES-CTR-encrypted Data protobuf
+// (portnum TEXT_MESSAGE_APP, payload = the text). Same crypto as
+// the terminal decoder, run in reverse. Returns the packet id
+// used (generated here so a both-sides send shares one id).
+// Wrap a payload in a meshtastic.Data protobuf for `portnum`,
+// encrypt it, and frame it with the 16-byte header (broadcast,
+// from = the station, hop 3/3, the side's channel hash).
+static size_t buildDataPacket(uint8_t hash, uint32_t portnum,
+                              const uint8_t *payload, size_t payloadLen,
+                              uint32_t id, uint8_t *out)
+{
+  uint8_t plain[220];
+  uint8_t *w = plain;
+  *w++ = 0x08;
+  putVarint(w, portnum);  // Data.portnum
+  *w++ = 0x12;            // Data.payload
+  putVarint(w, (uint32_t)payloadLen);
+  memcpy(w, payload, payloadLen);
+  w += payloadLen;
+  size_t plainLen = (size_t)(w - plain);
+  uint32_t from = STATION_NODE_NUM;
+  uint8_t nonce[16] = {0};
+  memcpy(nonce, &id, 4);
+  memcpy(nonce + 8, &from, 4);
+  uint8_t streamBlock[16] = {0};
+  size_t ncOff = 0;
+  mbedtls_aes_context aes;
+  mbedtls_aes_init(&aes);
+  mbedtls_aes_setkey_enc(&aes, kDefaultPsk, 128);
+  mbedtls_aes_crypt_ctr(&aes, plainLen, &ncOff, nonce, streamBlock,
+                        plain, out + 16);
+  mbedtls_aes_free(&aes);
+  memset(out, 0xFF, 4);  // to = broadcast
+  memcpy(out + 4, &from, 4);
+  memcpy(out + 8, &id, 4);
+  out[12] = 0x63;  // hop_limit 3, hop_start 3
+  out[13] = hash;
+  out[14] = 0;
+  out[15] = 0;
+  return 16 + plainLen;
+}
+
+// POST /send (session required): originate a broadcast text on
+// Radio 1, Radio 2, or both (one packet id across both sides).
+// The id is pre-inserted into the seen-table, so repeats of our
+// own message come back as DUPs and are never re-forwarded.
+static size_t buildTextPacket(uint8_t hash, const String &text,
+                              uint32_t id, uint8_t *out)
+{
+  return buildDataPacket(hash, 1, (const uint8_t *)text.c_str(),
+                         text.length(), id, out);
+}
+
+// meshtastic.User for the station's nodeinfo: id, long name,
+// short name, hw_model 255 (PRIVATE_HW, same as the variant).
+static size_t buildUserPayload(uint8_t *out)
+{
+  uint8_t *w = out;
+  char idbuf[12];
+  snprintf(idbuf, sizeof(idbuf), "!%08x", (unsigned)STATION_NODE_NUM);
+  *w++ = 0x0A;
+  *w++ = 9;
+  memcpy(w, idbuf, 9);
+  w += 9;
+  *w++ = 0x12;
+  putVarint(w, (uint32_t)stationLongName.length());
+  memcpy(w, stationLongName.c_str(), stationLongName.length());
+  w += stationLongName.length();
+  *w++ = 0x1A;
+  putVarint(w, (uint32_t)stationShortName.length());
+  memcpy(w, stationShortName.c_str(), stationShortName.length());
+  w += stationShortName.length();
+  *w++ = 0x20;
+  putVarint(w, 255);
+  return (size_t)(w - out);
+}
+
+// Nodeinfo beacon: announce the station on both sides ~20 s
+// after boot, then hourly. Rides the origin TX path (works with
+// forwarding off; the duty guard still applies at fire time).
+static uint32_t nextBeaconMs = 0;
+static void serviceBeacon()
+{
+  if (nextBeaconMs == 0) {
+    nextBeaconMs = millis() + 20000;
+    return;
+  }
+  if ((int32_t)(millis() - nextBeaconMs) < 0)
+    return;
+  nextBeaconMs = millis() + 3600000UL;
+  uint32_t id = esp_random();
+  if (id == 0)
+    id = 1;
+  seenCheckAndInsert(STATION_NODE_NUM, id);
+  uint8_t upl[96];
+  size_t ul = buildUserPayload(upl);
+  uint8_t pkt[16 + 128];
+  size_t n1 = buildDataPacket(kSideLF.hash, 4, upl, ul, id, pkt);
+  enqueueRaw(1, pkt, n1, STATION_NODE_NUM, id, 300);
+  size_t n2 = buildDataPacket(kSideLT.hash, 4, upl, ul, id, pkt);
+  enqueueRaw(2, pkt, n2, STATION_NODE_NUM, id, 1100);
+  logPush(clockStamp() + " You -> both: nodeinfo (" + stationLongName + ")");
+  Serial.println(F("Nodeinfo beacon queued on both sides"));
+}
+
+static void handleSend()
+{
+  if (!settingsAuthed()) {
+    webServer.send(403, "application/json", "{\"ok\":false,\"error\":\"Locked.\"}");
+    return;
+  }
+  String text = webServer.arg("text");
+  String tgt = webServer.arg("target");
+  for (size_t i = 0; i < text.length(); i++) {
+    char c = text[i];
+    if (c == '\r' || c == '\n')
+      text.setCharAt(i, ' ');
+  }
+  if (text.length() == 0 || text.length() > 200) {
+    webServer.send(400, "application/json",
+                   "{\"ok\":false,\"error\":\"Message must be 1-200 characters.\"}");
+    return;
+  }
+  if (tgt != "1" && tgt != "2" && tgt != "both") {
+    webServer.send(400, "application/json",
+                   "{\"ok\":false,\"error\":\"Bad target.\"}");
+    return;
+  }
+  uint32_t id = esp_random();
+  if (id == 0)
+    id = 1;
+  seenCheckAndInsert(STATION_NODE_NUM, id);
+  uint8_t pkt[16 + 212];
+  bool ok = true;
+  if (tgt == "1" || tgt == "both") {
+    size_t n = buildTextPacket(kSideLF.hash, text, id, pkt);
+    if (!enqueueRaw(1, pkt, n, STATION_NODE_NUM, id, 250))
+      ok = false;
+  }
+  if (tgt == "2" || tgt == "both") {
+    size_t n = buildTextPacket(kSideLT.hash, text, id, pkt);
+    if (!enqueueRaw(2, pkt, n, STATION_NODE_NUM, id, 900))
+      ok = false;
+  }
+  if (!ok) {
+    webServer.send(503, "application/json",
+                   "{\"ok\":false,\"error\":\"TX queue full - wait a few seconds and retry.\"}");
+    return;
+  }
+  if (tgt == "1" || tgt == "both")
+    logPush(clockStamp() + " You -> " + kSideLF.preset + ": " + text);
+  if (tgt == "2" || tgt == "both")
+    logPush(clockStamp() + " You -> " + kSideLT.preset + ": " + text);
+  Serial.print(F("Web send id=0x"));
+  printHex32(id);
+  Serial.print(F(" target="));
+  Serial.println(tgt);
+  webServer.send(200, "application/json", "{\"ok\":true}");
+}
+
+// POST /fwd (session required): live forwarding on/off switch.
+// Mirrors the serial 'r' key (queue cleared on off) and persists
+// the flag to NVS. Takes effect immediately - no reboot.
+static void handleFwd()
+{
+  if (!settingsAuthed()) {
+    webServer.send(403, "application/json", "{\"ok\":false,\"error\":\"Locked.\"}");
+    return;
+  }
+  String st = webServer.arg("state");
+  if (st != "on" && st != "off") {
+    webServer.send(400, "application/json", "{\"ok\":false,\"error\":\"Bad state.\"}");
+    return;
+  }
+  forwardOn = (st == "on");
+  if (!forwardOn)
+    clearQueue();
+  prefs.begin("multipass", false);
+  prefs.putBool("fwd", forwardOn);
+  prefs.end();
+  Serial.print(F("Forwarding "));
+  Serial.print(forwardOn ? F("ON") : F("OFF"));
+  Serial.println(F(" (web)"));
+  String j = "{\"ok\":true,\"forwarding\":";
+  j += forwardOn ? "true" : "false";
+  j += "}";
+  webServer.send(200, "application/json", j);
+}
+
+static void handleSettings()
+{
+  if (!settingsAuthed()) {
+    webServer.send(403, "application/json", "{\"ok\":false,\"error\":\"Locked.\"}");
+    return;
+  }
+  int p1 = webServer.arg("p1").toInt();
+  int p2 = webServer.arg("p2").toInt();
+  int t1 = webServer.arg("t1").toInt();
+  int t2 = webServer.arg("t2").toInt();
+  int b1 = webServer.arg("b1").toInt();
+  int b2 = webServer.arg("b2").toInt();
+  String newpin = webServer.arg("newpin");
+  String lname = webServer.arg("lname");
+  String sname = webServer.arg("sname");
+  const char *err = nullptr;
+  if (p1 < 0 || p1 >= NUM_PRESETS || p2 < 0 || p2 >= NUM_PRESETS)
+    err = "Unknown preset.";
+  else if (p1 == p2)
+    err = "Both radios cannot use the same preset.";
+  else if (t1 < -9 || t1 > 22 || t2 < -9 || t2 > 22)
+    err = "TX power out of range (-9..22 dBm).";
+  else if (newpin.length() > 0 && (newpin.length() != 4 || !allDigits(newpin)))
+    err = "New code must be exactly 4 digits.";
+  else if (lname.length() < 1 || lname.length() > 39 ||
+           sname.length() < 1 || sname.length() > 4)
+    err = "Long name 1-39 chars, short name 1-4 chars.";
+  else if (lname.indexOf('"') >= 0 || lname.indexOf('\\') >= 0 ||
+           sname.indexOf('"') >= 0 || sname.indexOf('\\') >= 0)
+    err = "Names cannot contain quotes or backslashes.";
+  if (err) {
+    webServer.send(200, "application/json",
+                   String("{\"ok\":false,\"error\":\"") + err + "\"}");
+    return;
+  }
+  prefs.begin("multipass", false);
+  prefs.putUChar("preset1", (uint8_t)p1);
+  prefs.putUChar("preset2", (uint8_t)p2);
+  prefs.putChar("txpwr1", (int8_t)t1);
+  prefs.putChar("txpwr2", (int8_t)t2);
+  prefs.putBool("rxbst1", b1 != 0);
+  prefs.putBool("rxbst2", b2 != 0);
+  if (newpin.length() > 0)
+    prefs.putString("setpin", newpin);
+  prefs.putString("lname", lname);
+  prefs.putString("sname", sname);
+  prefs.end();
+  webServer.send(200, "application/json", "{\"ok\":true}");
+  rebootDueMs = millis() + 900;  // apply-on-reboot (SPEC §7)
+}
+
+// Last valid packet heard per side, for the dashboard.
+struct LastPkt {
+  bool valid = false;
+  uint32_t from = 0;
+  uint32_t id = 0;
+  uint8_t hop = 0;
+  uint8_t hopStart = 0;
+  size_t len = 0;
+  float rssi = 0;
+  float snr = 0;
+  uint32_t atMs = 0;
+};
+static LastPkt lastPkt1, lastPkt2;
+
+// RX airtime bookkeeping for the channel-utilisation estimate
+// (mirrors the TX rings in the forwarding section).
+static TxStamp rxAirLog[2][24];
+static uint8_t rxAirHead[2] = {0, 0};
+
+static void stampRxAir(int sideNum, uint32_t airMs)
+{
+  int i = sideNum - 1;
+  rxAirLog[i][rxAirHead[i]].atMs = millis();
+  rxAirLog[i][rxAirHead[i]].airMs = (uint16_t)airMs;
+  rxAirHead[i] = (rxAirHead[i] + 1) % 24;
+}
+
+static uint32_t rxAirtimeUsedMs(int sideIdx, uint32_t now)
+{
+  uint32_t sum = 0;
+  for (int i = 0; i < 24; i++)
+    if (rxAirLog[sideIdx][i].atMs != 0 &&
+        now - rxAirLog[sideIdx][i].atMs < 60000)
+      sum += rxAirLog[sideIdx][i].airMs;
+  return sum;
+}
+
+static float utilPercent(int sideIdx, uint32_t now)
+{
+  uint32_t total = airtimeUsedMs(sideIdx, now) +
+                   rxAirtimeUsedMs(sideIdx, now);
+  return (float)total / 600.0f;  // percent of the last 60 s
+}
+
+static String uptimeStr()
+{
+  uint32_t s = millis() / 1000;
+  char buf[24];
+  snprintf(buf, sizeof(buf), "%ud %02u:%02u:%02u",
+           (unsigned)(s / 86400), (unsigned)((s / 3600) % 24),
+           (unsigned)((s / 60) % 60), (unsigned)(s % 60));
+  return String(buf);
+}
+
+static String hex32(uint32_t v)
+{
+  char buf[11];
+  snprintf(buf, sizeof(buf), "0x%08x", (unsigned)v);
+  return String(buf);
+}
+
+static void sideJson(String &j, const char *key, const SideConfig &cfg,
+                     const Counters &c, const LastPkt &lp, float noise,
+                     int sideIdx)
+{
+  uint32_t now = millis();
+  j += ",\"";
+  j += key;
+  j += "\":{\"preset\":\"";
+  j += cfg.preset;
+  j += "\",\"freqMHz\":";
+  j += String(cfg.freqMHz, 3);
+  j += ",\"rx\":";
+  j += c.rx;
+  j += ",\"valid\":";
+  j += c.valid;
+  j += ",\"new\":";
+  j += c.newPkt;
+  j += ",\"dup\":";
+  j += c.dup;
+  j += ",\"tx\":";
+  j += c.txRepeat;
+  j += ",\"bridgeTx\":";
+  j += c.txBridge;
+  j += ",\"txSuppressed\":";
+  j += c.txSuppressed;
+  j += ",\"txBusy\":";
+  j += c.txBusy;
+  j += ",\"guardDrops\":";
+  j += c.txGuard;
+  j += ",\"hop0\":";
+  j += c.hop0;
+  j += ",\"noiseFloorDbm\":";
+  j += (noise == 0.0f) ? "null" : String(noise, 1);
+  j += ",\"utilPercent\":";
+  j += String(utilPercent(sideIdx, now), 1);
+  j += ",\"lastPacket\":";
+  if (!lp.valid) {
+    j += "null";
+  } else {
+    j += "{\"from\":\"";
+    j += hex32(lp.from);
+    j += "\",\"id\":\"";
+    j += hex32(lp.id);
+    j += "\",\"hop\":\"";
+    j += lp.hop;
+    j += "/";
+    j += lp.hopStart;
+    j += "\",\"len\":";
+    j += (unsigned)lp.len;
+    j += ",\"rssi\":";
+    j += String(lp.rssi, 1);
+    j += ",\"snr\":";
+    j += String(lp.snr, 2);
+    j += ",\"ageSec\":";
+    j += (now - lp.atMs) / 1000;
+    j += "}";
+  }
+  j += "}";
+}
+
+static void handleJson()
+{
+  String j = "{";
+  j += "\"station\":\"MultipassRelayStation\"";
+  j += ",\"rev\":\"" FW_REV "\"";
+  j += ",\"uptimeSec\":";
+  j += millis() / 1000;
+  j += ",\"uptime\":\"";
+  j += uptimeStr();
+  j += "\"";
+  j += ",\"forwarding\":";
+  j += forwardOn ? "true" : "false";
+  j += ",\"freeHeap\":";
+  j += ESP.getFreeHeap();
+  j += ",\"seenTable\":";
+  j += seenStored;
+  j += ",\"txQueue\":";
+  j += txQueueDepth();
+  j += ",\"wifi\":{\"ssid\":\"";
+  j += wifiSsid;
+  j += "\",\"ip\":\"";
+  j += WiFi.localIP().toString();
+  j += "\",\"rssi\":";
+  j += WiFi.RSSI();
+  j += "}";
+  sideJson(j, "radio1", kSideLF, c1, lastPkt1, noiseFloor1, 0);
+  sideJson(j, "radio2", kSideLT, c2, lastPkt2, noiseFloor2, 1);
+  j += ",\"settings\":{\"locked\":";
+  j += settingsAuthed() ? "false" : "true";
+  j += ",\"longName\":\"";
+  j += stationLongName;
+  j += "\",\"shortName\":\"";
+  j += stationShortName;
+  j += "\"";
+  j += ",\"radio1\":{\"presetId\":";
+  j += kSideLF.presetId;
+  j += ",\"txPower\":";
+  j += kSideLF.txPower;
+  j += ",\"rxBoost\":";
+  j += kSideLF.rxBoost ? "true" : "false";
+  j += "},\"radio2\":{\"presetId\":";
+  j += kSideLT.presetId;
+  j += ",\"txPower\":";
+  j += kSideLT.txPower;
+  j += ",\"rxBoost\":";
+  j += kSideLT.rxBoost ? "true" : "false";
+  j += "},\"presets\":[";
+  for (uint8_t i = 0; i < NUM_PRESETS; i++) {
+    if (i)
+      j += ",";
+    j += "{\"id\":";
+    j += i;
+    j += ",\"name\":\"";
+    j += kPresets[i].name;
+    j += "\",\"freqMHz\":";
+    j += String(presetFreqMHz(i), 3);
+    j += ",\"bwKhz\":";
+    j += String(kPresets[i].bwKhz, 1);
+    j += ",\"sf\":";
+    j += kPresets[i].sf;
+    j += ",\"cr\":";
+    j += kPresets[i].cr;
+    j += ",\"hash\":";
+    j += channelHash(kPresets[i].name);
+    j += "}";
+  }
+  j += "]}";
+  j += "}";
+  webServer.send(200, "application/json", j);
+}
+
+static void sideHtml(String &h, const char *title, const SideConfig &cfg,
+                     const Counters &c, const LastPkt &lp, float noise,
+                     int sideIdx)
+{
+  h += "<h2>";
+  h += title;
+  h += " — ";
+  h += cfg.preset;
+  h += " (";
+  h += String(cfg.freqMHz, 3);
+  h += " MHz)</h2><table>";
+  h += "<tr><th>RX</th><th>Valid</th><th>New</th><th>Dup</th><th>TX</th>"
+       "<th>Bridge TX</th><th>Suppressed</th><th>Queue-full</th>"
+       "<th>Guard drops</th><th>Hop-0</th></tr><tr><td>";
+  h += c.rx;
+  h += "</td><td>";
+  h += c.valid;
+  h += "</td><td>";
+  h += c.newPkt;
+  h += "</td><td>";
+  h += c.dup;
+  h += "</td><td>";
+  h += c.txRepeat;
+  h += "</td><td>";
+  h += c.txBridge;
+  h += "</td><td>";
+  h += c.txSuppressed;
+  h += "</td><td>";
+  h += c.txBusy;
+  h += "</td><td>";
+  h += c.txGuard;
+  h += "</td><td>";
+  h += c.hop0;
+  h += "</td></tr></table><p>Noise floor: ";
+  h += (noise == 0.0f) ? String("—") : String(noise, 1) + " dBm";
+  h += " &middot; Channel utilisation (60 s): ";
+  h += String(utilPercent(sideIdx, millis()), 1);
+  h += " %<br>Last packet: ";
+  if (!lp.valid) {
+    h += "<span class='dim'>none yet</span>";
+  } else {
+    h += "from ";
+    h += hex32(lp.from);
+    h += " id ";
+    h += hex32(lp.id);
+    h += " hop ";
+    h += lp.hop;
+    h += "/";
+    h += lp.hopStart;
+    h += " len ";
+    h += (unsigned)lp.len;
+    h += " RSSI ";
+    h += String(lp.rssi, 1);
+    h += " dBm SNR ";
+    h += String(lp.snr, 2);
+    h += " dB, ";
+    h += (millis() - lp.atMs) / 1000;
+    h += " s ago";
+  }
+  h += "</p>";
+}
+
+static const char kPage[] PROGMEM = R"MPAGE(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Multipass Relay Station</title>
+<style>
+:root{--card:#0A1836;--card2:#0D2050;--line:#1E3A6E;--txt:#EDF2FF;--mut:#93A5CC;--lime:#A9D92B;--cyan:#2BB7C6;--term:#020B06;--phos:#46FF7A}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,'Segoe UI',Roboto,sans-serif;color:var(--txt);background:linear-gradient(155deg,#04081A 0%,#071227 52%,#0A1E46 100%);min-height:100vh}
+body::before{content:"";position:fixed;inset:0;background-image:linear-gradient(rgba(90,130,220,.06) 1px,transparent 1px),linear-gradient(90deg,rgba(90,130,220,.06) 1px,transparent 1px);background-size:44px 44px;pointer-events:none}
+body::after{content:"";position:fixed;inset:0;background:radial-gradient(900px 480px at 88% -8%,rgba(38,90,200,.35),transparent 60%);pointer-events:none}
+.wrap{position:relative;max-width:1180px;margin:0 auto;padding:28px 18px 40px}
+header.top{display:flex;flex-wrap:wrap;align-items:flex-end;gap:14px 26px;margin-bottom:18px}
+.mark{width:46px;height:46px;border-radius:12px;background:linear-gradient(140deg,var(--lime),#6FA316);display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:900;color:#0A1402;box-shadow:0 6px 22px rgba(169,217,43,.35)}
+h1{font-size:1.65rem;margin:0;line-height:1.1;font-weight:800}
+h1 .thin{color:var(--lime)}
+.tag{color:var(--cyan);font-size:.72rem;letter-spacing:.32em;text-transform:uppercase;margin-top:5px;font-weight:600}
+.pills{display:flex;flex-wrap:wrap;gap:8px;margin-left:auto}
+.pill{background:rgba(13,32,80,.65);border:1px solid var(--line);border-radius:99px;padding:7px 13px;font-size:.8rem;color:var(--mut);white-space:nowrap}
+.pill b{color:var(--txt);font-weight:700}
+.pill.on{border-color:rgba(169,217,43,.55);color:var(--lime);font-weight:700}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:820px){.grid{grid-template-columns:1fr}}
+.card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);border-radius:16px;padding:20px 22px;box-shadow:0 12px 32px rgba(0,0,0,.35)}
+.cardhead{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.cardhead h2{margin:0;font-size:1.02rem;letter-spacing:.22em;text-transform:uppercase;color:#fff}
+.freq{margin-left:auto;color:var(--cyan);font-weight:700;font-size:1.05rem}
+.kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:6px 0 16px}
+@media(max-width:520px){.kpis{grid-template-columns:repeat(3,1fr)}}
+.kpi{background:rgba(4,10,28,.55);border:1px solid rgba(30,58,110,.7);border-radius:12px;padding:10px 6px 8px;text-align:center}
+.num{font-size:2.1rem;font-weight:800;line-height:1.05;color:#fff;font-variant-numeric:tabular-nums}
+.num.lime{color:var(--lime)}.num.cyan{color:var(--cyan)}
+.lab{font-size:.62rem;letter-spacing:.16em;text-transform:uppercase;color:var(--mut);margin-top:3px}
+.meter{margin:10px 0}
+.meter .row{display:flex;justify-content:space-between;align-items:baseline}
+.meter .name{font-size:.7rem;letter-spacing:.18em;text-transform:uppercase;color:var(--mut)}
+.meter .val{font-size:1.25rem;font-weight:800}
+.bar{height:9px;background:#050D24;border:1px solid var(--line);border-radius:99px;margin-top:5px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--cyan),var(--lime));border-radius:99px;transition:width .6s}
+.last{font-size:.92rem;margin:14px 0 4px}
+.ex{font-size:.78rem;color:var(--mut);margin:0}
+.termcard{grid-column:1/-1}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--lime);box-shadow:0 0 10px var(--lime);margin-right:9px;animation:pulse 2s infinite}
+@keyframes pulse{50%{opacity:.35}}
+#term{background:var(--term);border:1px solid #14532D;border-radius:12px;padding:14px 16px;height:330px;overflow-y:auto;font-family:ui-monospace,'Cascadia Mono',Menlo,Consolas,monospace;font-size:.93rem;line-height:1.55;color:var(--phos);text-shadow:0 0 7px rgba(70,255,122,.4);box-shadow:inset 0 0 60px rgba(0,0,0,.75);background-image:repeating-linear-gradient(0deg,rgba(255,255,255,.025) 0 1px,transparent 1px 3px)}
+#term .line{white-space:pre-wrap;word-break:break-word}
+#term .dimline{color:#2E9E57;text-shadow:none}
+#term a.maplink{color:#57B6FF;text-decoration:underline;text-underline-offset:3px;cursor:pointer;text-shadow:0 0 7px rgba(87,182,255,.45)}
+#term a.maplink:hover{color:#9AD4FF}
+.cursor{display:inline-block;width:9px;height:1.02em;background:var(--phos);vertical-align:text-bottom;animation:blink 1.06s steps(1) infinite;box-shadow:0 0 8px rgba(70,255,122,.6)}
+@keyframes blink{50%{opacity:0}}
+select{background:#050D24;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:9px 11px;font-size:1rem;width:100%}
+.pinbox{background:#050D24;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:9px 11px;width:140px;text-align:center;letter-spacing:.4em;font-size:1.15rem}
+.btn{background:#12295C;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:10px 16px;font-size:.95rem;cursor:pointer}
+.btn.lime{background:linear-gradient(140deg,var(--lime),#7FB01B);color:#0A1402;font-weight:800;border:none}
+.btn.ghost{background:transparent}
+.sbtn{width:34px;height:34px;border-radius:8px;background:#12295C;color:var(--txt);border:1px solid var(--line);font-size:1.1rem;cursor:pointer}
+.setgrid{display:grid;grid-template-columns:1fr 1fr;gap:22px}
+.fwdrow{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;padding:11px 13px;border:1px solid var(--line);border-radius:12px;background:rgba(13,32,80,.45);font-weight:700}
+.fwdsw{border-radius:99px;padding:8px 16px;font:inherit;font-size:.85rem;font-weight:800;cursor:pointer;border:1px solid rgba(255,93,93,.45);background:rgba(255,93,93,.12);color:#FF8A8A}
+.fwdsw.on{border-color:rgba(169,217,43,.55);background:rgba(169,217,43,.13);color:var(--lime)}
+.msgin{flex:1;letter-spacing:0;text-align:left;font-size:1rem;padding:11px 13px;width:100%}
+.idrow{display:grid;grid-template-columns:1fr 132px;gap:14px;margin-bottom:8px}
+@media(max-width:820px){.setgrid{grid-template-columns:1fr}}
+.setside h3{margin:0 0 6px;font-size:.95rem;letter-spacing:.14em;text-transform:uppercase}
+.flab{display:block;font-size:.68rem;letter-spacing:.16em;text-transform:uppercase;color:var(--mut);margin:14px 0 6px}
+.chk{display:flex;gap:8px;align-items:center;margin-top:16px;font-size:.95rem}
+.knobwrap{display:flex;gap:16px;align-items:center}
+.knob{--ang:135deg;width:104px;height:104px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#1B3263,#0A1836 70%);border:2px solid var(--line);position:relative;cursor:ns-resize;touch-action:none;box-shadow:0 8px 20px rgba(0,0,0,.45)}
+.knobpointer{position:absolute;inset:0;transform:rotate(var(--ang))}
+.knobpointer::before{content:"";position:absolute;left:50%;top:7px;width:4px;height:30px;margin-left:-2px;border-radius:2px;background:var(--lime);box-shadow:0 0 8px rgba(169,217,43,.8)}
+.knobcap{position:absolute;inset:34px;border-radius:50%;background:radial-gradient(circle at 40% 32%,#24457F,#0C1E42);border:1px solid var(--line)}
+.knobval{font-size:1.5rem;font-weight:800}
+.kbtns{display:flex;gap:6px;margin-top:6px}
+footer{color:var(--mut);font-size:.78rem;margin-top:18px;text-align:center}
+footer a{color:var(--cyan)}
+</style></head>
+<body><div class="wrap">
+<header class="top">
+<div class="mark">M</div>
+<div><h1>Multipass <span class="thin">Relay Station</span></h1>
+<div class="tag">Meshtastic Preset Bridge &middot; LilyGO T-LoRa Dual</div></div>
+<div class="pills">
+<span class="pill on" id="fwdPill">Forwarding</span>
+<span class="pill" id="wifiPill">WiFi &mdash;</span>
+<span class="pill">Uptime <b id="upV">&mdash;</b></span>
+<span class="pill">Heap <b id="heapV">&mdash;</b></span>
+<span class="pill">Seen <b id="seenV">&mdash;</b></span>
+</div>
+</header>
+<div class="grid">
+<section class="card">
+<div class="cardhead"><h2 id="pn1">Radio 1</h2><span class="freq" id="pf1">&mdash;</span></div>
+<div class="kpis">
+<div class="kpi"><div class="num" id="rx1">&ndash;</div><div class="lab">Received</div></div>
+<div class="kpi"><div class="num lime" id="tx1">&ndash;</div><div class="lab">Transmitted</div></div>
+<div class="kpi"><div class="num cyan" id="br1">&ndash;</div><div class="lab">Bridged</div></div>
+<div class="kpi"><div class="num" id="nw1">&ndash;</div><div class="lab">New</div></div>
+<div class="kpi"><div class="num" id="dp1">&ndash;</div><div class="lab">Duplicates</div></div>
+</div>
+<div class="meter"><div class="row"><span class="name">Noise floor</span><span class="val" id="nf1">&mdash;</span></div><div class="bar"><i id="nfb1"></i></div></div>
+<div class="meter"><div class="row"><span class="name">Channel utilisation</span><span class="val" id="ut1">&mdash;</span></div><div class="bar"><i id="utb1"></i></div></div>
+<p class="last" id="lp1">Last packet: &mdash;</p>
+<p class="ex" id="ex1"></p>
+</section>
+<section class="card">
+<div class="cardhead"><h2 id="pn2">Radio 2</h2><span class="freq" id="pf2">&mdash;</span></div>
+<div class="kpis">
+<div class="kpi"><div class="num" id="rx2">&ndash;</div><div class="lab">Received</div></div>
+<div class="kpi"><div class="num lime" id="tx2">&ndash;</div><div class="lab">Transmitted</div></div>
+<div class="kpi"><div class="num cyan" id="br2">&ndash;</div><div class="lab">Bridged</div></div>
+<div class="kpi"><div class="num" id="nw2">&ndash;</div><div class="lab">New</div></div>
+<div class="kpi"><div class="num" id="dp2">&ndash;</div><div class="lab">Duplicates</div></div>
+</div>
+<div class="meter"><div class="row"><span class="name">Noise floor</span><span class="val" id="nf2">&mdash;</span></div><div class="bar"><i id="nfb2"></i></div></div>
+<div class="meter"><div class="row"><span class="name">Channel utilisation</span><span class="val" id="ut2">&mdash;</span></div><div class="bar"><i id="utb2"></i></div></div>
+<p class="last" id="lp2">Last packet: &mdash;</p>
+<p class="ex" id="ex2"></p>
+</section>
+<section class="card termcard">
+<div class="cardhead"><h2><span class="dot"></span>Live Traffic</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">DECODED CHANNEL MESSAGES</span><button id="chimbtn" class="btn ghost" style="padding:5px 12px;font-size:.78rem">CHIME: OFF</button></div>
+<div id="term"><div id="tlines"></div><div class="line"><span style="color:#2E9E57">multipass@tlora-dual:~$</span> <span class="cursor"></span></div></div>
+</section>
+<section class="card">
+<div class="cardhead"><h2>Messaging</h2><span class="freq" id="msgAs" style="font-size:.78rem;letter-spacing:.16em">BROADCAST &middot; AS !DC47B6D9</span></div>
+<div id="msglock">
+<p class="ex">Sending messages needs the settings code &mdash; unlock in the Settings card below (same code; one unlock covers both cards).</p>
+</div>
+<div id="msgview" style="display:none">
+<div style="display:flex;gap:10px;align-items:center">
+<input id="msgtxt" type="text" maxlength="200" placeholder="Type a message for the mesh&hellip;" class="pinbox msgin">
+</div>
+<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:12px">
+<span class="flab" style="margin:0">Send on</span>
+<label class="chk"><input type="radio" name="msgtgt" value="both" checked> Both</label>
+<label class="chk"><input type="radio" name="msgtgt" value="1"> <span id="msglab1">Radio 1</span></label>
+<label class="chk"><input type="radio" name="msgtgt" value="2"> <span id="msglab2">Radio 2</span></label>
+<button id="msgsend" class="btn lime">Send</button>
+<span id="msgstatus" class="ex"></span>
+</div>
+<p class="ex" style="margin-top:10px">A channel broadcast from the station itself, encrypted with the channel's default key like any Meshtastic text. Max 200 characters; your message also appears in the terminal above.</p>
+</div>
+</section>
+<section class="card termcard">
+<div class="cardhead"><h2>Settings</h2><span class="freq" id="lockstate" style="font-size:.78rem;letter-spacing:.16em">LOCKED</span></div>
+<div id="lockview">
+<p class="ex" style="margin-bottom:12px">The stats above are open on the LAN. Changing a radio's preset, TX power (gain) or RX boost needs the settings code.</p>
+<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+<input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="&bull;&bull;&bull;&bull;" class="pinbox">
+<button id="unlockbtn" class="btn">Unlock settings</button>
+<span id="lockmsg" class="ex"></span>
+</div>
+</div>
+<div id="setview" style="display:none">
+<div class="fwdrow"><span>Forwarding</span><button type="button" id="fwdBtn" class="fwdsw on">&#9679; Forwarding ON</button></div>
+<div class="idrow">
+<div><label class="flab">Station long name</label><input id="lname" type="text" maxlength="39" class="pinbox msgin"></div>
+<div><label class="flab">Short name</label><input id="sname" type="text" maxlength="4" class="pinbox msgin"></div>
+</div>
+<p class="ex" style="margin:0 0 14px">The name other nodes see for this station. It announces itself (nodeinfo) on both channels ~20 s after boot and hourly. Saved with the button below (stores + reboots).</p>
+<div class="setgrid">
+<div class="setside">
+<h3 id="settitle1">Radio 1</h3>
+<label class="flab">Preset (channel)</label>
+<select id="sel1"></select>
+<p class="ex" id="pd1" style="margin-top:6px"></p>
+<label class="flab">TX power &mdash; the gain knob</label>
+<div class="knobwrap">
+<div class="knob" id="knob1"><div class="knobpointer"></div><div class="knobcap"></div></div>
+<div><div class="knobval" id="kv1">22 dBm</div>
+<div class="kbtns"><button class="sbtn" id="kminus1">&minus;</button><button class="sbtn" id="kplus1">+</button></div>
+<p class="ex" style="margin-top:6px">Drag the knob or scroll on it.<br>High-power PA range: &minus;9 to +22 dBm.</p></div>
+</div>
+<label class="chk"><input type="checkbox" id="boost1"> RX boosted gain</label>
+</div>
+<div class="setside">
+<h3 id="settitle2">Radio 2</h3>
+<label class="flab">Preset (channel)</label>
+<select id="sel2"></select>
+<p class="ex" id="pd2" style="margin-top:6px"></p>
+<label class="flab">TX power &mdash; the gain knob</label>
+<div class="knobwrap">
+<div class="knob" id="knob2"><div class="knobpointer"></div><div class="knobcap"></div></div>
+<div><div class="knobval" id="kv2">22 dBm</div>
+<div class="kbtns"><button class="sbtn" id="kminus2">&minus;</button><button class="sbtn" id="kplus2">+</button></div>
+<p class="ex" style="margin-top:6px">Drag the knob or scroll on it.<br>High-power PA range: &minus;9 to +22 dBm.</p></div>
+</div>
+<label class="chk"><input type="checkbox" id="boost2"> RX boosted gain</label>
+</div>
+</div>
+<div style="margin-top:18px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+<label class="flab" style="margin:0">New code (optional)</label>
+<input id="newpin" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="4 digits" class="pinbox" style="letter-spacing:.2em">
+<button id="savebtn" class="btn lime">Save &amp; reboot</button>
+<button id="lockbtn" class="btn ghost">Lock</button>
+<span id="savemsg" class="ex"></span>
+</div>
+<p class="ex" style="margin-top:10px">Saving stores everything to NVS and reboots the station with the new radio settings. The same preset on both radios is refused.</p>
+</div>
+</section>
+</div>
+<footer>Stats open on the LAN &middot; settings code-protected &middot; firmware rev <span id="revV">&mdash;</span> &middot; JSON at <a href="/json">/json</a> &middot; Designed by Chad Ringström 2026</footer>
+</div>
+<script>
+const $=function(id){return document.getElementById(id)};
+function clamp(v,a,b){return v<a?a:(v>b?b:v)}
+function setRadio(n,r){
+  $('pn'+n).textContent='Radio '+n+' \u2014 '+r.preset;
+  $('pf'+n).textContent=r.freqMHz.toFixed(3)+' MHz';
+  $('rx'+n).textContent=r.rx; $('tx'+n).textContent=r.tx; $('br'+n).textContent=r.bridgeTx;
+  $('nw'+n).textContent=r.new; $('dp'+n).textContent=r.dup;
+  if(r.noiseFloorDbm){ $('nf'+n).textContent=r.noiseFloorDbm.toFixed(1)+' dBm'; $('nfb'+n).style.width=clamp((r.noiseFloorDbm+120)/40*100,0,100)+'%'; }
+  $('ut'+n).textContent=r.utilPercent.toFixed(1)+'%'; $('utb'+n).style.width=clamp(r.utilPercent/25*100,0,100)+'%';
+  const lp=r.lastPacket;
+  $('lp'+n).textContent=lp?('Last packet \u2014 from '+lp.from+' \u00B7 id '+lp.id+' \u00B7 hop '+lp.hop+' \u00B7 '+lp.len+' B \u00B7 RSSI '+lp.rssi.toFixed(1)+' dBm \u00B7 SNR '+lp.snr.toFixed(2)+' \u00B7 '+lp.ageSec+' s ago'):'Last packet: none yet';
+  $('ex'+n).textContent='Valid '+r.valid+' \u00B7 Suppressed '+r.txSuppressed+' \u00B7 Busy '+r.txBusy+' \u00B7 Guard drops '+r.guardDrops+' \u00B7 Hop-0 ignored '+r.hop0;
+}
+let upBase=null, upBaseAt=0;
+function fmtUp(s){ const d=Math.floor(s/86400); const p=function(n){ return String(n).padStart(2,'0'); }; return d+'d '+p(Math.floor(s%86400/3600))+':'+p(Math.floor(s%3600/60))+':'+p(s%60); }
+setInterval(function(){ if(upBase===null) return; $('upV').textContent=fmtUp(upBase+Math.floor((Date.now()-upBaseAt)/1000)); },1000);
+async function stats(){
+  try{
+    const j=await (await fetch('/json')).json();
+    const fp=$('fwdPill');
+    if(j.forwarding){ fp.textContent='\u25CF Forwarding ON'; fp.className='pill on'; }
+    else{ fp.textContent='\u25CF Forwarding OFF'; fp.className='pill'; }
+    const fb=$('fwdBtn');
+    if(j.forwarding){ fb.textContent='\u25CF Forwarding ON'; fb.className='fwdsw on'; }
+    else{ fb.textContent='\u25CF Forwarding OFF'; fb.className='fwdsw'; }
+    $('wifiPill').textContent=(j.wifi&&j.wifi.ssid)?('WiFi '+j.wifi.ssid+' \u00B7 '+j.wifi.ip+' \u00B7 '+j.wifi.rssi+' dBm'):'WiFi not connected';
+    if(typeof j.uptimeSec==='number'){ upBase=j.uptimeSec; upBaseAt=Date.now(); $('upV').textContent=fmtUp(upBase); }
+    else $('upV').textContent=j.uptime;
+    $('heapV').textContent=Math.round(j.freeHeap/1024)+' KB';
+    $('seenV').textContent=j.seenTable+'/256 \u00B7 Q '+j.txQueue+'/6';
+    $('revV').textContent=j.rev;
+    setRadio(1,j.radio1); setRadio(2,j.radio2); applySettings(j);
+  }catch(e){}
+}
+function renderLine(s){
+  const d=document.createElement('div'); d.className='line';
+  const m=s.match(/position (-?\d+\.\d+), (-?\d+\.\d+)/);
+  if(!m){ d.textContent=s; return d; }
+  const a=document.createElement('a');
+  a.className='maplink'; a.target='_blank'; a.rel='noopener';
+  a.href='https://www.google.com/maps/search/?api=1&query='+m[1]+','+m[2];
+  a.textContent=m[1]+', '+m[2];
+  a.title='Open in Google Maps';
+  d.appendChild(document.createTextNode(s.slice(0,m.index)+'position '));
+  d.appendChild(a);
+  d.appendChild(document.createTextNode(s.slice(m.index+m[0].length)));
+  return d;
+}
+let lastLog=null;
+async function traffic(){
+  try{
+    const t=await (await fetch('/log')).text();
+    if(t===lastLog) return; lastLog=t;
+    const box=$('tlines'); box.innerHTML='';
+    const lines=t.split('\n').filter(function(x){return x.length>0});
+    if(prevLines!==null && chimeOn){ let fresh=[];
+      if(lines.length>prevLines.length) fresh=lines.slice(prevLines.length);
+      else if(lines.length&&prevLines.length&&lines[lines.length-1]!==prevLines[prevLines.length-1]) fresh=[lines[lines.length-1]];
+      if(fresh.some(function(s){ return s.indexOf(' You -> ')<0; })) ding(); }
+    prevLines=lines;
+    if(!lines.length){ const d=document.createElement('div'); d.className='line dimline'; d.textContent='\u2026 listening \u2014 decoded traffic will appear here \u2026'; box.appendChild(d); }
+    lines.forEach(function(s){ box.appendChild(renderLine(s)); });
+    const term=$('term'); term.scrollTop=term.scrollHeight;
+  }catch(e){}
+}
+
+let presets=[], setSig='';
+const knobVal={1:22,2:22};
+function knobDraw(n){ const v=knobVal[n]; const ang=-135+(v+9)/31*270; $('knob'+n).style.setProperty('--ang',ang+'deg'); $('kv'+n).textContent=v+' dBm'; }
+function knobSet(n,v){ knobVal[n]=Math.max(-9,Math.min(22,Math.round(v))); knobDraw(n); }
+function knobWire(n){ const el=$('knob'+n); let dragY=null,dragV=0;
+  el.addEventListener('pointerdown',function(e){ dragY=e.clientY; dragV=knobVal[n]; el.setPointerCapture(e.pointerId); });
+  el.addEventListener('pointermove',function(e){ if(dragY===null) return; knobSet(n,dragV+(dragY-e.clientY)/3); });
+  el.addEventListener('pointerup',function(){ dragY=null; });
+  el.addEventListener('wheel',function(e){ e.preventDefault(); knobSet(n,knobVal[n]+(e.deltaY<0?1:-1)); },{passive:false});
+  $('kminus'+n).onclick=function(){ knobSet(n,knobVal[n]-1); };
+  $('kplus'+n).onclick=function(){ knobSet(n,knobVal[n]+1); };
+}
+function presetDetails(n){ const p=presets[Number($('sel'+n).value)]; if(p) $('pd'+n).textContent=p.freqMHz.toFixed(3)+' MHz \u00B7 BW '+p.bwKhz+' kHz \u00B7 SF'+p.sf+' \u00B7 CR 4/'+p.cr+' \u00B7 channel hash 0x'+p.hash.toString(16).toUpperCase(); }
+function applySettings(j){
+  const s=j.settings; if(!s) return;
+  if(s.presets && s.presets.length && !presets.length){ presets=s.presets;
+    [1,2].forEach(function(n){ const sel=$('sel'+n); presets.forEach(function(p){ const o=document.createElement('option'); o.value=p.id; o.textContent=p.name; sel.appendChild(o); }); sel.onchange=function(){ presetDetails(n); }; });
+  }
+  $('lockview').style.display=s.locked?'':'none';
+  $('setview').style.display=s.locked?'none':'';
+  $('msglock').style.display=s.locked?'':'none';
+  $('msgview').style.display=s.locked?'none':'';
+  const ls=$('lockstate');
+  ls.textContent=s.locked?'LOCKED':'UNLOCKED';
+  ls.style.color=s.locked?'':'var(--lime)';
+  $('msgAs').textContent='BROADCAST \u00B7 AS '+(s.longName?s.longName.toUpperCase():'!DC47B6D9');
+  const sig=[s.radio1.presetId,s.radio2.presetId,s.radio1.txPower,s.radio2.txPower,s.radio1.rxBoost,s.radio2.rxBoost,s.longName,s.shortName].join('|');
+  if(!s.locked && sig!==setSig && presets.length){ setSig=sig;
+    $('sel1').value=s.radio1.presetId; $('sel2').value=s.radio2.presetId;
+    knobSet(1,s.radio1.txPower); knobSet(2,s.radio2.txPower);
+    $('boost1').checked=!!s.radio1.rxBoost;     $('boost2').checked=!!s.radio2.rxBoost;
+    $('lname').value=s.longName||''; $('sname').value=s.shortName||'';
+    $('msglab1').textContent='Radio 1 \u2014 '+presets[s.radio1.presetId].name;
+    $('msglab2').textContent='Radio 2 \u2014 '+presets[s.radio2.presetId].name;
+    $('settitle1').textContent='Radio 1 \u2014 running '+presets[s.radio1.presetId].name;
+    $('settitle2').textContent='Radio 2 \u2014 running '+presets[s.radio2.presetId].name;
+    presetDetails(1); presetDetails(2);
+  }
+}
+async function post(path,params){ const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(params).toString()}); return r.json(); }
+$('unlockbtn').onclick=async function(){ const pin=$('pin').value.trim(); if(pin.length!==4){ $('lockmsg').textContent='Enter the 4-digit code.'; return; }
+  try{ const r=await post('/unlock',{pin:pin}); if(r.ok){ $('lockmsg').textContent=''; $('pin').value=''; stats(); } else $('lockmsg').textContent=r.error||'Wrong code.'; }catch(e){ $('lockmsg').textContent='Request failed.'; } };
+$('pin').addEventListener('keydown',function(e){ if(e.key==='Enter') $('unlockbtn').click(); });
+let chimeOn=false, actx=null, prevLines=null;
+function ding(){ if(!actx||!chimeOn) return; const t0=actx.currentTime;
+  [[1318.5,0],[1760,0.11]].forEach(function(n){ const o=actx.createOscillator(), g=actx.createGain();
+    o.type='sine'; o.frequency.value=n[0];
+    g.gain.setValueAtTime(0.0001,t0+n[1]); g.gain.exponentialRampToValueAtTime(0.22,t0+n[1]+0.02); g.gain.exponentialRampToValueAtTime(0.0001,t0+n[1]+0.34);
+    o.connect(g); g.connect(actx.destination); o.start(t0+n[1]); o.stop(t0+n[1]+0.4); }); }
+$('chimbtn').onclick=function(){ if(!actx){ try{ actx=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){} }
+  if(actx&&actx.state==='suspended') actx.resume();
+  chimeOn=!chimeOn; this.textContent=chimeOn?'CHIME: ON':'CHIME: OFF'; this.classList.toggle('lime',chimeOn);
+  if(chimeOn) ding(); };
+$('fwdBtn').onclick=async function(){ const fb=$('fwdBtn'); const turnOn=fb.className.indexOf('on')<0; fb.disabled=true;
+  try{ const r=await fetch('/fwd',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'state='+(turnOn?'on':'off')}); const j=await r.json(); if(j&&j.ok) stats(); }catch(e){}
+  fb.disabled=false; };
+async function doSend(){ const t=$('msgtxt').value.trim(); if(!t){ $('msgstatus').textContent='Type a message first.'; return; }
+  const tgt=document.querySelector('input[name="msgtgt"]:checked').value;
+  $('msgsend').disabled=true; $('msgstatus').textContent='Sending\u2026';
+  try{ const r=await post('/send',{text:t,target:tgt});
+    if(r.ok){ $('msgstatus').textContent='Sent \u2713 \u2014 watch the terminal.'; $('msgtxt').value=''; traffic(); }
+    else $('msgstatus').textContent=r.error||'Send failed.';
+  }catch(e){ $('msgstatus').textContent='Request failed.'; }
+  $('msgsend').disabled=false; }
+$('msgsend').onclick=doSend;
+$('msgtxt').addEventListener('keydown',function(e){ if(e.key==='Enter') doSend(); });
+$('lockbtn').onclick=async function(){ try{ await post('/lock',{}); setSig=''; stats(); }catch(e){} };
+$('savebtn').onclick=async function(){ const np=$('newpin').value.trim();
+  if(np && np.length!==4){ $('savemsg').textContent='New code must be 4 digits (or left blank).'; return; }
+  if($('sel1').value===$('sel2').value){ $('savemsg').textContent='Both radios cannot use the same preset.'; return; }
+  $('savemsg').textContent='Saving\u2026';
+  try{ const r=await post('/settings',{p1:$('sel1').value,p2:$('sel2').value,t1:knobVal[1],t2:knobVal[2],b1:$('boost1').checked?1:0,b2:$('boost2').checked?1:0,newpin:np,lname:$('lname').value.trim(),sname:$('sname').value.trim()});
+    if(r.ok){ $('savemsg').textContent='Saved \u2014 the station is rebooting with the new settings. Give it a few seconds.'; setSig=''; }
+    else $('savemsg').textContent=r.error||'Save failed.';
+  }catch(e){ $('savemsg').textContent='Request failed.'; } };
+knobWire(1); knobWire(2);
+stats(); traffic(); setInterval(stats,5000); setInterval(traffic,2500);
+</script>
+</body></html>
+)MPAGE";
+
+static void handleRoot()
+{
+  webServer.send_P(200, "text/html; charset=utf-8", kPage);
+}
+
+static void handleLog()
+{
+  String out;
+  out.reserve(6144);
+  uint32_t count = logSeq < LOG_LINES ? logSeq : LOG_LINES;
+  for (uint32_t i = 0; i < count; i++) {
+    uint8_t idx = (uint8_t)((logHead + LOG_LINES - count + i) % LOG_LINES);
+    out += logRing[idx];
+    out += '\n';
+  }
+  webServer.send(200, "text/plain; charset=utf-8", out);
+}
+
+static void wifiBegin()
+{
+  if (wifiSsid.length() == 0)
+    return;
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  lastWifiTryMs = millis();
+}
+
+static void wifiService()
+{
+  if (wifiSsid.length() == 0)
+    return;
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!webRunning) {
+      if (!webRoutesSet) {
+        webServer.on("/", handleRoot);
+        webServer.on("/json", handleJson);
+        webServer.on("/log", handleLog);
+        webServer.on("/unlock", HTTP_POST, handleUnlock);
+        webServer.on("/lock", HTTP_POST, handleLock);
+        webServer.on("/settings", HTTP_POST, handleSettings);
+        webServer.on("/fwd", HTTP_POST, handleFwd);
+        webServer.on("/send", HTTP_POST, handleSend);
+        {
+          const char *hdrs[] = {"Cookie"};
+          webServer.collectHeaders(hdrs, 1);
+        }
+        webRoutesSet = true;
+      }
+      webServer.begin();
+      setenv("TZ", "CST6CDT,M3.2.0/2,M11.1.0/2", 1);
+      tzset();
+      configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+      MDNS.begin("multipass");
+      webRunning = true;
+      Serial.print(F("WiFi connected — dashboard at http://"));
+      Serial.print(WiFi.localIP());
+      Serial.println(F("/ (or http://multipass.local/)"));
+    }
+    webServer.handleClient();
+  } else {
+    webRunning = false;
+    if (millis() - lastWifiTryMs > 30000) {
+      Serial.println(F("WiFi reconnecting..."));
+      WiFi.disconnect();
+      WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+      lastWifiTryMs = millis();
+    }
+  }
+}
+
+// Idle-channel RSSI sampling, ~every 10 s per listening radio.
+// getRSSI(false, true) reads the instantaneous channel RSSI while
+// leaving the radio in RX (the skipReceive form — the plain form
+// would drop the radio to standby afterwards). Smoothed with an
+// EMA; a sample taken during a neighbour's packet just blips the
+// average, which is fine for a floor estimate. 0 means the read
+// failed and is ignored (a real floor is never 0 dBm).
+static void noiseService()
+{
+  if (millis() - lastNoiseMs < 10000)
+    return;
+  lastNoiseMs = millis();
+  float r;
+  if (listen1 && !flag1) {
+    r = radio1.getRSSI(false, true);
+    if (r != 0.0f)
+      noiseFloor1 = (noiseFloor1 == 0.0f) ? r : noiseFloor1 * 0.7f + r * 0.3f;
+  }
+  if (listen2 && !flag2) {
+    r = radio2.getRSSI(false, true);
+    if (r != 0.0f)
+      noiseFloor2 = (noiseFloor2 == 0.0f) ? r : noiseFloor2 * 0.7f + r * 0.3f;
+  }
+}
+
+// Serial credential entry ('w'): two line prompts run as a state
+// machine, so the radios keep being serviced while Chad types.
+// The password is masked with '*' as he types.
+static uint8_t wifiPrompt = 0;  // 0 idle, 1 = SSID line, 2 = password line
+static String wifiLineBuf;
+static String wifiNewSsid;
+
+static void wifiPromptStart()
+{
+  wifiPrompt = 1;
+  wifiLineBuf = "";
+  Serial.println(F("Set WiFi credentials (stored in NVS; used only "
+                   "for the dashboard)."));
+  Serial.print(F("SSID: "));
+}
+
+// Returns true when the character was consumed by the prompt.
+static bool wifiPromptChar(char ch)
+{
+  if (wifiPrompt == 0)
+    return false;
+  if (ch == '\r')
+    return true;
+  if (ch != '\n') {
+    wifiLineBuf += ch;
+    if (wifiPrompt == 2)
+      Serial.print('*');
+    return true;
+  }
+  if (wifiPrompt == 1) {
+    wifiNewSsid = wifiLineBuf;
+    wifiLineBuf = "";
+    wifiPrompt = 2;
+    Serial.println();
+    Serial.print(F("Password: "));
+    return true;
+  }
+  Serial.println();
+  wifiPrompt = 0;
+  prefs.begin("multipass", false);
+  prefs.putString("wssid", wifiNewSsid);
+  prefs.putString("wpass", wifiLineBuf);
+  prefs.end();
+  wifiSsid = wifiNewSsid;
+  wifiPass = wifiLineBuf;
+  wifiLineBuf = "";
+  Serial.print(F("Saved. Connecting to "));
+  Serial.println(wifiSsid);
+  WiFi.disconnect();
+  wifiBegin();
+  return true;
+}
+
+// Handle one flagged reception. May queue Stage D transmissions;
+// they are fired by serviceTxQueue().
+static void handleRx(LR1121 &radio, const SideConfig &cfg, Counters &cnt,
+                     const char *side, int sideNum)
+{
+  uint8_t buf[256];
+  size_t len = radio.getPacketLength();
+  if (len == 0) {
+    // Spurious trigger with an empty buffer — seen right after our
+    // own transmissions (Stage C 0.3.0 flash test, 2026-12-02). A
+    // zero-byte frame is never a real packet: re-arm and return
+    // without touching the counters or the log.
+    radio.startReceive();
+    return;
+  }
+  if (len > sizeof(buf))
+    len = sizeof(buf);
+  int state = radio.readData(buf, len);
+  if (state == RADIOLIB_ERR_CRC_MISMATCH) {
+    cnt.crcFail++;
+    colStart(kColWarn);
+    Serial.print(side);
+    Serial.print(F(" CRC mismatch (packet heard, CRC failed)"));
+    colEnd();
+    Serial.println();
+  } else if (state != RADIOLIB_ERR_NONE) {
+    Serial.print(side);
+    Serial.print(F(" readData FAILED, code "));
+    Serial.println(state);
+  } else {
+    cnt.rx++;
+    ledEvent(sideNum, false);  // green blink(s): a packet was received
+    if (len < 17) {
+      cnt.tooShort++;
+      colStart(sideNum == 1 ? kColR1Rx : kColR2Rx);
+      Serial.print(side);
+      Serial.print(F(" too short: "));
+      Serial.print(len);
+      Serial.print(F(" bytes"));
+      colEnd();
+      Serial.println();
+    } else {
+      uint32_t to = le32(&buf[0]);
+      uint32_t from = le32(&buf[4]);
+      uint32_t id = le32(&buf[8]);
+      uint8_t flags = buf[12];
+      uint8_t hash = buf[13];
+      uint8_t hopLimit = flags & 0x07;
+      uint8_t hopStart = (flags >> 5) & 0x07;
+      bool ok = (hash == cfg.hash);
+      bool dup = false;
+      if (ok) {
+        cnt.valid++;
+        // Seen-table check comes before the hop gate (SPEC.md §4):
+        // even a hop-0 packet counts as seen.
+        dup = seenCheckAndInsert(from, id);
+        if (dup)
+          cnt.dup++;
+        else
+          cnt.newPkt++;
+        if (hopLimit == 0)
+          cnt.hop0++;
+      } else {
+        cnt.hashMiss++;
+      }
+      // Stage D (SPEC §4): a first sighting with hops left queues
+      // both transmissions — bridge (cross-side, hash rewritten,
+      // due first) and repeat (same-side). A repeat sighting on a
+      // side cancels that side's queued repeat; bridges never cancel.
+      if (ok) {
+        if (!dup && hopLimit > 0) {
+          int other = (sideNum == 1) ? 2 : 1;
+          uint8_t otherHash = (other == 1) ? kSideLF.hash : kSideLT.hash;
+          enqueueTx(other, KIND_BRIDGE, buf, len, from, id, flags,
+                    hopLimit, otherHash, (uint32_t)random(200, 800));
+          enqueueTx(sideNum, KIND_REPEAT, buf, len, from, id, flags,
+                    hopLimit, 0, (uint32_t)random(1000, 2000));
+        } else if (dup) {
+          cancelRepeatFor(sideNum, from, id);
+        }
+      }
+      colStart(ok ? (sideNum == 1 ? kColR1Rx : kColR2Rx) : kColWarn);
+      Serial.print(side);
+      Serial.print(ok ? (dup ? F(" DUP    ") : F(" NEW    "))
+                      : F(" hash?  "));
+      Serial.print(F("from=0x"));
+      printHex32(from);
+      Serial.print(F(" id=0x"));
+      printHex32(id);
+      Serial.print(F(" to=0x"));
+      printHex32(to);
+      Serial.print(F(" hash=0x"));
+      if (hash < 0x10)
+        Serial.print('0');
+      Serial.print(hash, HEX);
+      Serial.print(F(" hop="));
+      Serial.print(hopLimit);
+      Serial.print('/');
+      Serial.print(hopStart);
+      Serial.print(F(" len="));
+      Serial.print(len);
+      Serial.print(F(" RSSI="));
+      Serial.print(radio.getRSSI());
+      Serial.print(F(" SNR="));
+      Serial.print(radio.getSNR());
+      colEnd();
+      Serial.println();
+      if (ok) {
+        // Stage E: remember this packet for the dashboard, and log
+        // its airtime for the channel-utilisation estimate.
+        LastPkt &lp = (sideNum == 1) ? lastPkt1 : lastPkt2;
+        lp.valid = true;
+        lp.from = from;
+        lp.id = id;
+        lp.hop = hopLimit;
+        lp.hopStart = hopStart;
+        lp.len = len;
+        lp.rssi = radio.getRSSI();
+        lp.snr = radio.getSNR();
+        lp.atMs = millis();
+        stampRxAir(sideNum, (uint32_t)(radio.getTimeOnAir(len) / 1000));
+        if (!dup) decodeAndLog(cfg.preset, from, to, id, buf + 16, (size_t)(len - 16));
+      }
+    }
+  }
+  // Back to listening immediately.
+  radio.startReceive();
+}
+
+// ---- Setup / loop --------------------------------------------------------
+void setup()
+{
+  Serial.begin(115200);
+  delay(500);
+  Serial.println();
+  Serial.println(F("=== MultipassRelayStation — Stage E: bridge + WiFi dashboard — rev " FW_REV " ==="));
+  randomSeed((uint32_t)(ESP.getEfuseMac() & 0xFFFFFFFFULL));
+
+  loadSettings();
+  for (int s = 0; s < 2; s++) {
+    const SideConfig &cfg = (s == 0) ? kSideLF : kSideLT;
+    Serial.print(s == 0 ? F("R1 ") : F("R2 "));
+    Serial.print(cfg.preset);
+    Serial.print(F(": "));
+    Serial.print(cfg.freqMHz, 3);
+    Serial.print(F(" MHz, BW "));
+    Serial.print(cfg.bwKhz, 1);
+    Serial.print(F(", SF"));
+    Serial.print(cfg.sf);
+    Serial.print(F(", CR 4/"));
+    Serial.print(cfg.cr);
+    Serial.print(F(", hash 0x"));
+    Serial.print(cfg.hash, HEX);
+    Serial.print(F(", TX "));
+    Serial.print(cfg.txPower);
+    Serial.print(F(" dBm, RX boost "));
+    Serial.println(cfg.rxBoost ? F("on") : F("off"));
+  }
+  if (kSideLF.presetId == PRESET_LF && kSideLF.hash != 0x08)
+    Serial.println(F("WARNING: LongFast hash is not the verified 0x08."));
+  if (kSideLT.presetId == PRESET_LT && kSideLT.hash != 0x76)
+    Serial.println(F("WARNING: LongTurbo hash is not the verified 0x76."));
+
+  pinMode(SW1_TX, OUTPUT);
+  pinMode(SW1_RX, OUTPUT);
+  pinMode(SW2_TX, OUTPUT);
+  digitalWrite(SW1_TX, LOW);
+  digitalWrite(SW1_RX, LOW);
+  digitalWrite(SW2_TX, LOW);
+
+  radioSPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, R1_CS);
+
+  char lbl1[28], lbl2[28];
+  snprintf(lbl1, sizeof(lbl1), "R1 %s ", kSideLF.preset);
+  snprintf(lbl2, sizeof(lbl2), "R2 %s ", kSideLT.preset);
+  bool ok1 = beginRadio(radio1, kSideLF, lbl1);
+  bool ok2 = beginRadio(radio2, kSideLT, lbl2);
+  if (!ok1 || !ok2) {
+    Serial.println(F("HALT: a radio failed to init. Note the code above, "
+                     "power-cycle, and report back."));
+    while (true) {
+      delay(1000);
+    }
+  }
+
+  radio1.setIrqAction(onRx1);
+  radio2.setIrqAction(onRx2);
+
+  led.begin();
+  led.setBrightness(48);  // clearly visible, not desk-blinding
+  led.clear();
+  led.show();
+  ledQueueEvent(led.Color(255, 255, 255), 1);  // boot: LED alive
+  Serial.println(F("LED: 1 blink = Radio 1, 2 blinks = Radio 2; "
+                   "green = RX, red = TX."));
+
+  // Default: BOTH radios (Stage B). '1' / '2' narrow to one side.
+  if (listen1)
+    startRx(radio1, femRx1, "R1");
+  if (listen2)
+    startRx(radio2, femRx2, "R2");
+
+  Serial.println(F("Listening on BOTH radios. Send 1 for R1 only, "
+                   "2 for R2 only, s for stats, c to clear the "
+                   "seen-table, h for help."));
+  Serial.println(F("Forwarding (r or web toggles): first sighting of a "
+                   "packet is bridged cross-side, then repeated "
+                   "same-side, hop -1 each. Guards: 6 s/min TX duty "
+                   "per side, 20 bridges/min per direction. "
+                   "ANSI colour OFF (a enables it)."));
+  prefs.begin("multipass", true);
+  wifiSsid = prefs.getString("wssid", "");
+  wifiPass = prefs.getString("wpass", "");
+  prefs.end();
+  if (wifiSsid.length() > 0) {
+    Serial.print(F("WiFi: connecting to "));
+    Serial.println(wifiSsid);
+    wifiBegin();
+  } else {
+    Serial.println(F("WiFi: not configured — press w to set the "
+                     "dashboard credentials."));
+  }
+  lastStatsMs = millis();
+}
+
+void loop()
+{
+  serviceBeacon();
+  if (Serial.available()) {
+    char c = (char)Serial.read();
+    if (wifiPromptChar(c)) {
+      // consumed by the WiFi credential prompt
+    } else switch (c) {
+    case '1':
+      listen1 = true;
+      listen2 = false;
+      flag1 = false;
+      flag2 = false;
+      clearQueueFor(2);  // R2 out of service: drop its queued TX
+      startRx(radio1, femRx1, "R1");
+      Serial.print(F("Now listening: R1 / "));
+      Serial.println(kSideLF.preset);
+      break;
+    case '2':
+      listen1 = false;
+      listen2 = true;
+      flag1 = false;
+      flag2 = false;
+      clearQueueFor(1);  // R1 out of service: drop its queued TX
+      startRx(radio2, femRx2, "R2");
+      Serial.print(F("Now listening: R2 / "));
+      Serial.println(kSideLT.preset);
+      break;
+    case 'b':
+      listen1 = listen2 = true;
+      flag1 = false;
+      flag2 = false;
+      startRx(radio1, femRx1, "R1");
+      startRx(radio2, femRx2, "R2");
+      Serial.println(F("Now listening: BOTH radios"));
+      break;
+    case 's':
+      printStats();
+      break;
+    case 'c':
+      seenClear();
+      Serial.println(F("seen-table cleared — next sighting of any "
+                       "packet counts as NEW"));
+      break;
+    case 'a':
+      colorOn = !colorOn;
+      Serial.print(F("ANSI colour "));
+      Serial.println(colorOn ? F("ON") : F("OFF"));
+      break;
+    case 'r':
+      forwardOn = !forwardOn;
+      if (!forwardOn)
+        clearQueue();
+      Serial.print(F("Forwarding "));
+      Serial.println(forwardOn ? F("ON") : F("OFF (Stage B behaviour)"));
+      break;
+    case 'w':
+      wifiPromptStart();
+      break;
+    case 'p':
+      prefs.begin("multipass", false);
+      prefs.putString("setpin", "1234");
+      prefs.end();
+      settingsPin = "1234";
+      sessionToken[0] = 0;
+      Serial.println(F("Web settings code reset to 1234; "
+                       "web sessions locked."));
+      break;
+    case 'h':
+      printHelp();
+      break;
+    default:
+      break;
+    }
+  }
+
+  if (listen1 && flag1) {
+    flag1 = false;
+    handleRx(radio1, kSideLF, c1, "R1", 1);
+  }
+  if (listen2 && flag2) {
+    flag2 = false;
+    handleRx(radio2, kSideLT, c2, "R2", 2);
+  }
+
+  ledService();
+  serviceTxQueue();
+  wifiService();
+  if (rebootDueMs && (int32_t)(millis() - rebootDueMs) >= 0) {
+    Serial.println(F("Rebooting to apply new settings..."));
+    Serial.flush();
+    ESP.restart();
+  }
+  noiseService();
+
+  if (millis() - lastStatsMs > 60000) {
+    lastStatsMs = millis();
+    printStats();
+  }
+  delay(5);
+}
