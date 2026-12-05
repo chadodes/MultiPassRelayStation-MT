@@ -1,4 +1,42 @@
-# MultipassRelayStation — Stage E rev 0.7.0 (preset / gain settings)
+# MultipassRelayStation — Stage E rev 0.8.0 (preset / gain settings)
+
+Rev 0.8.0 (2026-12-05) — console + graphs feature bundle, built
+after the 0.7.1 soak passed (56+ h, counters reconciling):
+
+- **App descriptors:** the terminal names every common Meshtastic
+  app (full port table from the 2.8.3 sources) instead of
+  "app #N" — store & forward (65), range test, waypoint,
+  paxcounter, map report, ATAK, ~30 in all.
+- **Decoded telemetry:** telemetry packets expand inline:
+  `telemetry: batt 87% · 4.13 V · ch-util 2.9% · air-util 0.8% ·
+  up 3d 04:12` for device metrics, or temperature / humidity /
+  pressure for environment nodes.
+- **Resizable terminal:** drag bar under the Live Traffic
+  terminal (140–900 px, default 330 px), size kept per browser.
+- **Noise floor history:** each radio card gains a history graph
+  under its noise meter with 1h / 6h / 12h / 24h buttons, fed by
+  a 24 h ring buffer in firmware (1 sample/min, RAM only) served
+  from `/noise`.
+
+`multipass-stage-e-v0.8.0.bin` — factory image, 1,167,968 B,
+SHA-256 f36db8198960f8b152ca3f9cfd12ebf0b9a9b88d8cf98fe76511993832edb03c.
+Confirmed running 2026-12-05 via an app-only flash at 0x10000 —
+WiFi, MQTT, station names, presets and TX powers all survived
+in NVS (verified live: MQTT reconnected on its own minutes
+after the flash). A serial setup script for factory-flash
+recoveries lives in `tools/` (walks the `w` and `m` prompts).
+
+Rev 0.7.1 (2026-12-02) — last-position publishing for the HA Map
+card: decoded POSITION packets now also publish
+`{"latitude","longitude","from","side"}` (retained) to
+`multipass/last_position`, with a matching discovery sensor
+(24 entities total) whose latitude/longitude attributes are what
+the Home Assistant Map card plots. The updated
+`docs/lovelace-multipass.yaml` appends a `type: map` card.
+`multipass-stage-e-v0.7.1.bin` — factory image, 1,160,448 B,
+SHA-256 starts `267a4add29e45927`. Awaiting flash test.
+
+---
 
 Rev 0.7.0 (2026-12-02) — MQTT for Home Assistant (SPEC §8):
 - **Publish-only MQTT** (PubSubClient 2.8, vendored): full stats
@@ -108,7 +146,12 @@ boot-looped — ROM "flash read err, 1000" / ets_main.c 371, the
 bootloader region had been overwritten; both 0.5.2 bins verified
 good afterwards. Recovered by erase + factory flash; 0.5.2 then
 ran fine. App-only upgrade flashes are benched — use factory
-images at 0x0.)
+images at 0x0.) **Corrected 2026-12-05:** the boot loop's cause
+was identified — the app image had been written at 0x0,
+overwriting the bootloader at 0x1000. App-only flashes at
+0x10000 are verified good (rev 0.8.0, settings preserved) and
+are the standard upgrade route; factory at 0x0 is for first
+installs and recovery.
 
 ---
 

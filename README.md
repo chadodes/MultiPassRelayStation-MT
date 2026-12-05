@@ -83,7 +83,7 @@ both · `s` stats · `r` forwarding on/off · `a` ANSI colour ·
 
 ## Firmware
 
-Current release: **rev 0.7.0** — see
+Current release: **rev 0.8.0** — confirmed running 2026-12-05 (app-only upgrade, settings preserved) — see
 [Releases](https://github.com/chadodes/MultipassRelayStation/releases)
 for the factory bins (plus an archive release with every earlier
 stage build). Each stage of the build is a self-contained

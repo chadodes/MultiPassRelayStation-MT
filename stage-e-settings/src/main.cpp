@@ -99,7 +99,7 @@
 // (A=0.1, B=0.2, C=0.3, D=0.4, E=0.5; 1.0.0 = full bridge), patch
 // bumps per build handed to Chad. Release bins are named
 // multipass-stage-<x>-v<rev>.bin.
-#define FW_REV "0.7.0"
+#define FW_REV "0.8.0"
 
 // ---- Meshtastic protocol constants (SPEC.md §2) -------------------------
 // Default public-channel PSK (Meshtastic Channels.h `defaultpsk`).
@@ -939,6 +939,86 @@ static bool pbSkip(const uint8_t *&p, const uint8_t *end, uint32_t wire)
 // terminal line for the app types worth showing. Silent on failure.
 static void mqttPublishMessage(const char *side, const char *who,
                                  const char *text);
+static void mqttPublishPosition(const char *side, const char *who,
+                                int32_t latE7, int32_t lonE7);
+static void handleNoise();  // defined with the noise service below
+
+
+// Decode a meshtastic.Telemetry payload into a one-line summary for
+// the terminal: device metrics (battery, voltage, channel/air
+// utilisation, uptime) or environment metrics (temperature,
+// humidity, pressure) — whichever the sender included. Falls back
+// to the plain " sent telemetry" when nothing familiar is inside.
+static String telemetrySummary(const uint8_t *payload, size_t payloadLen)
+{
+  bool haveBatt = false, haveVolt = false, haveChU = false,
+       haveAirU = false, haveUp = false;
+  uint32_t batt = 0, upSec = 0;
+  float volt = 0, chU = 0, airU = 0;
+  bool haveTemp = false, haveHum = false, havePres = false;
+  float temp = 0, hum = 0, pres = 0;
+  const uint8_t *q = payload, *qend = payload + payloadLen;
+  while (q < qend) {
+    uint64_t tag;
+    if (!pbVarint(q, qend, tag)) break;
+    uint32_t field = (uint32_t)(tag >> 3), wire = (uint32_t)(tag & 7);
+    if ((field == 2 || field == 3) && wire == 2) {
+      uint64_t v;
+      if (!pbVarint(q, qend, v) || (uint64_t)(qend - q) < v) break;
+      const uint8_t *sq = q, *sqend = q + (size_t)v;
+      q += (size_t)v;
+      while (sq < sqend) {
+        uint64_t stag;
+        if (!pbVarint(sq, sqend, stag)) break;
+        uint32_t sf = (uint32_t)(stag >> 3), sw = (uint32_t)(stag & 7);
+        if (sw == 5 && sqend - sq >= 4) {
+          float f;
+          memcpy(&f, sq, 4);
+          sq += 4;
+          if (field == 2) {
+            if (sf == 2) { volt = f; haveVolt = true; }
+            else if (sf == 3) { chU = f; haveChU = true; }
+            else if (sf == 4) { airU = f; haveAirU = true; }
+          } else {
+            if (sf == 1) { temp = f; haveTemp = true; }
+            else if (sf == 2) { hum = f; haveHum = true; }
+            else if (sf == 3) { pres = f; havePres = true; }
+          }
+        } else if (sw == 0) {
+          uint64_t sv;
+          if (!pbVarint(sq, sqend, sv)) break;
+          if (field == 2 && sf == 1) { batt = (uint32_t)sv; haveBatt = true; }
+          else if (field == 2 && sf == 5) { upSec = (uint32_t)sv; haveUp = true; }
+        } else if (!pbSkip(sq, sqend, sw)) break;
+      }
+    } else if (!pbSkip(q, qend, wire)) break;
+  }
+  String out;
+  char buf[44];
+  auto add = [&](const char *piece) {
+    if (out.length()) out += " · ";
+    out += piece;
+  };
+  if (haveBatt) {
+    if (batt >= 101) add("ext power");
+    else { snprintf(buf, sizeof(buf), "batt %u%%", (unsigned)batt); add(buf); }
+  }
+  if (haveVolt) { snprintf(buf, sizeof(buf), "%.2f V", volt); add(buf); }
+  if (haveTemp) { snprintf(buf, sizeof(buf), "%.1f °C", temp); add(buf); }
+  if (haveHum) { snprintf(buf, sizeof(buf), "%.0f%% RH", hum); add(buf); }
+  if (havePres) { snprintf(buf, sizeof(buf), "%.1f hPa", pres); add(buf); }
+  if (haveChU) { snprintf(buf, sizeof(buf), "ch-util %.1f%%", chU); add(buf); }
+  if (haveAirU) { snprintf(buf, sizeof(buf), "air-util %.1f%%", airU); add(buf); }
+  if (haveUp) {
+    uint32_t d = upSec / 86400, hh = (upSec % 86400) / 3600, mm = (upSec % 3600) / 60;
+    if (d) snprintf(buf, sizeof(buf), "up %ud %02u:%02u", (unsigned)d, (unsigned)hh, (unsigned)mm);
+    else snprintf(buf, sizeof(buf), "up %u:%02u", (unsigned)hh, (unsigned)mm);
+    add(buf);
+  }
+  if (!out.length())
+    return String(" sent telemetry");
+  return String(" telemetry: ") + out;
+}
 
 static void decodeAndLog(const char *sideTag, uint32_t from, uint32_t to,
                          uint32_t id, const uint8_t *enc, size_t encLen)
@@ -1039,16 +1119,48 @@ static void decodeAndLog(const char *sideTag, uint32_t from, uint32_t to,
       snprintf(coords, sizeof(coords), " position %.5f, %.5f",
                lat / 1e7, lon / 1e7);
       logPush(head + coords);
+      mqttPublishPosition(sideTag, who, lat, lon);
     } else {
       logPush(head + " position update");
     }
+  } else if (portnum == 67) {  // TELEMETRY_APP
+    logPush(head + telemetrySummary(payload, payloadLen));
   } else {
     const char *app = nullptr;
     switch (portnum) {
+      case 2: app = "remote hardware"; break;
       case 5: app = "routing"; break;
-      case 67: app = "telemetry"; break;
+      case 6: app = "admin"; break;
+      case 7: app = "compressed text"; break;
+      case 8: app = "waypoint"; break;
+      case 9: app = "audio"; break;
+      case 10: app = "detection sensor"; break;
+      case 11: app = "alert"; break;
+      case 12: app = "key verification"; break;
+      case 13: app = "remote shell"; break;
+      case 32: app = "reply"; break;
+      case 33: app = "IP tunnel"; break;
+      case 34: app = "paxcounter"; break;
+      case 35: app = "store & forward ++"; break;
+      case 36: app = "node status"; break;
+      case 37: app = "mesh beacon"; break;
+      case 38: app = "paging"; break;
+      case 64: app = "serial"; break;
+      case 65: app = "store & forward"; break;
+      case 66: app = "range test"; break;
+      case 68: app = "ZPS"; break;
+      case 69: app = "simulator"; break;
       case 70: app = "traceroute"; break;
       case 71: app = "neighbor info"; break;
+      case 72: app = "ATAK"; break;
+      case 73: app = "map report"; break;
+      case 74: app = "power stress"; break;
+      case 75: app = "LoRaWAN bridge"; break;
+      case 76: app = "Reticulum tunnel"; break;
+      case 77: app = "Cayenne"; break;
+      case 79: app = "LoRa OTA"; break;
+      case 112: app = "group alarm"; break;
+      case 256: app = "private app"; break;
       default: break;
     }
     if (app) {
@@ -1733,6 +1845,15 @@ h1 .thin{color:var(--lime)}
 @keyframes pulse{50%{opacity:.35}}
 #term{background:var(--term);border:1px solid #14532D;border-radius:12px;padding:14px 16px;height:330px;overflow-y:auto;font-family:ui-monospace,'Cascadia Mono',Menlo,Consolas,monospace;font-size:.93rem;line-height:1.55;color:var(--phos);text-shadow:0 0 7px rgba(70,255,122,.4);box-shadow:inset 0 0 60px rgba(0,0,0,.75);background-image:repeating-linear-gradient(0deg,rgba(255,255,255,.025) 0 1px,transparent 1px 3px)}
 #term .line{white-space:pre-wrap;word-break:break-word}
+#termgrip{height:16px;display:flex;align-items:center;justify-content:center;cursor:ns-resize;touch-action:none}
+#termgrip span{display:block;width:52px;height:5px;border-radius:3px;background:#14532D}
+#termgrip:hover span{background:var(--lime)}
+.nfgraph{margin-top:10px}
+.nfgraph canvas{width:100%;height:64px;display:block;background:rgba(2,6,17,.55);border:1px solid rgba(143,163,200,.25);border-radius:8px}
+.nfbtns{display:flex;gap:6px;margin-top:6px;align-items:center}
+.nfbtns .lab2{font-size:.72rem;letter-spacing:.14em;color:#8FA3C8;text-transform:uppercase;margin-right:2px}
+.nfbtns button{background:transparent;border:1px solid rgba(143,163,200,.35);color:#8FA3C8;border-radius:20px;padding:2px 10px;font-size:.74rem;cursor:pointer}
+.nfbtns button.on{background:var(--lime);color:#0A1428;border-color:var(--lime);font-weight:700}
 #term .dimline{color:#2E9E57;text-shadow:none}
 #term a.maplink{color:#57B6FF;text-decoration:underline;text-underline-offset:3px;cursor:pointer;text-shadow:0 0 7px rgba(87,182,255,.45)}
 #term a.maplink:hover{color:#9AD4FF}
@@ -1788,6 +1909,7 @@ footer a{color:var(--cyan)}
 <div class="kpi"><div class="num" id="dp1">&ndash;</div><div class="lab">Duplicates</div></div>
 </div>
 <div class="meter"><div class="row"><span class="name">Noise floor</span><span class="val" id="nf1">&mdash;</span></div><div class="bar"><i id="nfb1"></i></div></div>
+<div class="nfgraph"><canvas id="nfg1"></canvas><div class="nfbtns" id="nfbtns1"><span class="lab2">History</span><button data-h="1">1h</button><button data-h="6">6h</button><button data-h="12">12h</button><button data-h="24" class="on">24h</button></div></div>
 <div class="meter"><div class="row"><span class="name">Channel utilisation</span><span class="val" id="ut1">&mdash;</span></div><div class="bar"><i id="utb1"></i></div></div>
 <p class="last" id="lp1">Last packet: &mdash;</p>
 <p class="ex" id="ex1"></p>
@@ -1802,6 +1924,7 @@ footer a{color:var(--cyan)}
 <div class="kpi"><div class="num" id="dp2">&ndash;</div><div class="lab">Duplicates</div></div>
 </div>
 <div class="meter"><div class="row"><span class="name">Noise floor</span><span class="val" id="nf2">&mdash;</span></div><div class="bar"><i id="nfb2"></i></div></div>
+<div class="nfgraph"><canvas id="nfg2"></canvas><div class="nfbtns" id="nfbtns2"><span class="lab2">History</span><button data-h="1">1h</button><button data-h="6">6h</button><button data-h="12">12h</button><button data-h="24" class="on">24h</button></div></div>
 <div class="meter"><div class="row"><span class="name">Channel utilisation</span><span class="val" id="ut2">&mdash;</span></div><div class="bar"><i id="utb2"></i></div></div>
 <p class="last" id="lp2">Last packet: &mdash;</p>
 <p class="ex" id="ex2"></p>
@@ -1809,6 +1932,7 @@ footer a{color:var(--cyan)}
 <section class="card termcard">
 <div class="cardhead"><h2><span class="dot"></span>Live Traffic</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">DECODED CHANNEL MESSAGES</span><button id="chimbtn" class="btn ghost" style="padding:5px 12px;font-size:.78rem">CHIME: OFF</button></div>
 <div id="term"><div id="tlines"></div><div class="line"><span style="color:#2E9E57">multipass@tlora-dual:~$</span> <span class="cursor"></span></div></div>
+<div id="termgrip" title="Drag to resize the terminal"><span></span></div>
 </section>
 <section class="card">
 <div class="cardhead"><h2>Messaging</h2><span class="freq" id="msgAs" style="font-size:.78rem;letter-spacing:.16em">BROADCAST &middot; AS !DC47B6D9</span></div>
@@ -2034,6 +2158,60 @@ $('savebtn').onclick=async function(){ const np=$('newpin').value.trim();
   }catch(e){ $('savemsg').textContent='Request failed.'; } };
 knobWire(1); knobWire(2);
 stats(); traffic(); setInterval(stats,5000); setInterval(traffic,2500);
+// Noise floor history graphs (rev 0.8.0)
+let nfRange={1:24,2:24}, nfFull={1:[],2:[]}, nfFetched=0;
+function drawNf(n){
+  const cv=$('nfg'+n); if(!cv) return;
+  const dpr=window.devicePixelRatio||1;
+  const w=cv.clientWidth, h=cv.clientHeight;
+  if(!w) return;
+  if(cv.width!==Math.round(w*dpr)){ cv.width=Math.round(w*dpr); cv.height=Math.round(h*dpr); }
+  const g=cv.getContext('2d'); g.setTransform(dpr,0,0,dpr,0,0);
+  g.clearRect(0,0,w,h);
+  const full=nfFull[n]||[];
+  const data=full.slice(-nfRange[n]*60);
+  let lo=-125, hi=-55;
+  data.forEach(v=>{ if(v!==null&&v!==undefined){ if(v-4<lo)lo=v-4; if(v+4>hi)hi=v+4; } });
+  g.strokeStyle='rgba(143,163,200,.18)'; g.fillStyle='rgba(143,163,200,.8)';
+  g.font='9px sans-serif'; g.lineWidth=1;
+  [-70,-90,-110].forEach(t=>{ if(t>lo&&t<hi){ const y=h-(t-lo)/(hi-lo)*h; g.beginPath(); g.moveTo(0,y); g.lineTo(w,y); g.stroke(); g.fillText(t+'',3,y-2); } });
+  if(data.length<2){ g.fillText('collecting...',8,14); return; }
+  const col = n===1 ? '#A9D92B' : '#2BB7C6';
+  g.beginPath();
+  let started=false;
+  data.forEach((v,i)=>{ if(v===null||v===undefined){ started=false; return; } const x=i/(data.length-1)*w, y=h-(v-lo)/(hi-lo)*h; if(!started){ g.moveTo(x,y); started=true; } else g.lineTo(x,y); });
+  g.strokeStyle=col; g.lineWidth=1.4; g.stroke();
+}
+function fetchNoise(){
+  const need=Math.max(nfRange[1],nfRange[2])*60;
+  fetch('/noise?n='+need).then(r=>r.json()).then(j=>{
+    nfFull={1:j.r1||[],2:j.r2||[]}; nfFetched=need;
+    drawNf(1); drawNf(2);
+  }).catch(()=>{});
+}
+[1,2].forEach(n=>{
+  const box=$('nfbtns'+n); if(!box) return;
+  box.querySelectorAll('button').forEach(b=>{
+    b.onclick=()=>{ nfRange[n]=parseInt(b.dataset.h,10);
+      box.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));
+      if(nfRange[n]*60>nfFetched) fetchNoise(); else drawNf(n); };
+  });
+});
+fetchNoise();
+setInterval(fetchNoise,30000);
+window.addEventListener('resize',()=>{ drawNf(1); drawNf(2); });
+// Resizable terminal: drag the bar under it (rev 0.8.0)
+(function(){
+  const term=$('term'), grip=$('termgrip');
+  if(!term||!grip) return;
+  const saved=parseInt(localStorage.getItem('termh')||'',10);
+  if(saved>=140&&saved<=900) term.style.height=saved+'px';
+  let drag=null;
+  grip.addEventListener('pointerdown',e=>{ drag={y:e.clientY,h:term.offsetHeight}; try{ grip.setPointerCapture(e.pointerId); }catch(_){} e.preventDefault(); });
+  grip.addEventListener('pointermove',e=>{ if(!drag) return; let nh=drag.h+(e.clientY-drag.y); nh=Math.max(140,Math.min(900,nh)); term.style.height=nh+'px'; });
+  grip.addEventListener('pointerup',()=>{ if(!drag) return; drag=null; localStorage.setItem('termh',String(term.offsetHeight)); });
+})();
+
 </script>
 </body></html>
 )MPAGE";
@@ -2075,6 +2253,7 @@ static void wifiService()
         webServer.on("/", handleRoot);
         webServer.on("/json", handleJson);
         webServer.on("/log", handleLog);
+        webServer.on("/noise", handleNoise);
         webServer.on("/unlock", HTTP_POST, handleUnlock);
         webServer.on("/lock", HTTP_POST, handleLock);
         webServer.on("/settings", HTTP_POST, handleSettings);
@@ -2115,6 +2294,52 @@ static void wifiService()
 // EMA; a sample taken during a neighbour's packet just blips the
 // average, which is fine for a floor estimate. 0 means the read
 // failed and is ignored (a real floor is never 0 dBm).
+
+// ---- Noise floor history (rev 0.8.0) ----------------------------------
+// One sample per minute per radio into a 24 h ring buffer (1,440
+// int8 slots each, -128 = no sample). RAM-only: a reboot restarts
+// the graph; Home Assistant keeps the long-term record via MQTT.
+#define NF_HIST_N 1440
+static int8_t nfHist1[NF_HIST_N], nfHist2[NF_HIST_N];
+static uint16_t nfHistHead = 0;
+static uint16_t nfHistCount = 0;
+static uint32_t lastNfHistMs = 0;
+
+static void nfHistPush()
+{
+  nfHist1[nfHistHead] = noiseFloor1 == 0.0f ? (int8_t)-128 : (int8_t)lroundf(noiseFloor1);
+  nfHist2[nfHistHead] = noiseFloor2 == 0.0f ? (int8_t)-128 : (int8_t)lroundf(noiseFloor2);
+  nfHistHead = (nfHistHead + 1) % NF_HIST_N;
+  if (nfHistCount < NF_HIST_N)
+    nfHistCount++;
+}
+
+static void handleNoise()
+{
+  int want = webServer.hasArg("n") ? webServer.arg("n").toInt() : 60;
+  if (want < 1)
+    want = 1;
+  if (want > NF_HIST_N)
+    want = NF_HIST_N;
+  if (want > nfHistCount)
+    want = nfHistCount;
+  String j = "{\"stepSec\":60,\"r1\":[";
+  for (int side = 0; side < 2; side++) {
+    if (side == 1)
+      j += "],\"r2\":[";
+    const int8_t *hist = side == 0 ? nfHist1 : nfHist2;
+    for (int i = 0; i < want; i++) {
+      int idx = (nfHistHead - want + i + NF_HIST_N * 2) % NF_HIST_N;
+      int8_t v = hist[idx];
+      if (i)
+        j += ",";
+      j += (v == (int8_t)-128) ? "null" : String((int)v);
+    }
+  }
+  j += "]}";
+  webServer.send(200, "application/json", j);
+}
+
 static void noiseService()
 {
   if (millis() - lastNoiseMs < 10000)
@@ -2130,6 +2355,10 @@ static void noiseService()
     r = radio2.getRSSI(false, true);
     if (r != 0.0f)
       noiseFloor2 = (noiseFloor2 == 0.0f) ? r : noiseFloor2 * 0.7f + r * 0.3f;
+  }
+  if (millis() - lastNfHistMs >= 60000) {
+    lastNfHistMs = millis();
+    nfHistPush();
   }
 }
 
@@ -2153,6 +2382,7 @@ static String wifiNewSsid;
 #define MQTT_STATE_T MQTT_BASE "/state"
 #define MQTT_AVAIL_T MQTT_BASE "/availability"
 #define MQTT_MSG_T MQTT_BASE "/last_message"
+#define MQTT_POS_T MQTT_BASE "/last_position"
 
 static WiFiClient mqttNet;
 static PubSubClient mqtt(mqttNet);
@@ -2171,6 +2401,26 @@ static String jsonEsc(const char *s)
       o += ch;
   }
   return o;
+}
+
+static void mqttPublishPosition(const char *side, const char *who,
+                                int32_t latE7, int32_t lonE7)
+{
+  if (!mqttUp)
+    return;
+  char la[16], lo[16];
+  snprintf(la, sizeof(la), "%.6f", latE7 / 1e7);
+  snprintf(lo, sizeof(lo), "%.6f", lonE7 / 1e7);
+  String j = "{\"latitude\":";
+  j += la;
+  j += ",\"longitude\":";
+  j += lo;
+  j += ",\"from\":\"";
+  j += jsonEsc(who);
+  j += "\",\"side\":\"";
+  j += jsonEsc(side);
+  j += "\"}";
+  mqtt.publish(MQTT_POS_T, j.c_str(), true);
 }
 
 static void mqttPublishMessage(const char *side, const char *who, const char *text)
@@ -2291,6 +2541,12 @@ static void mqttPublishDiscovery()
                         "{{ value_json.text }}");
     p += ",\"json_attr_t\":\"" MQTT_MSG_T "\"";
     discPub("sensor", "last_message", p);
+  }
+  {
+    String p = discBase("Last position", "last_position", MQTT_POS_T,
+                        "{{ value_json.from }}");
+    p += ",\"json_attr_t\":\"" MQTT_POS_T "\"";
+    discPub("sensor", "last_position", p);
   }
 }
 

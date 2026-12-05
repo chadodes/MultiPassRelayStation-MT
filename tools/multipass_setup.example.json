@@ -1,0 +1,9 @@
+{
+  "port": "COM4",
+  "wifi_ssid": "YourWiFiName",
+  "wifi_password": "your-wifi-password",
+  "mqtt_host": "192.168.1.10",
+  "mqtt_port": 1883,
+  "mqtt_user": "mqtt-user",
+  "mqtt_password": "mqtt-password"
+}

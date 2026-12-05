@@ -213,6 +213,11 @@ Per received packet, in order:
   per-text last-message topic, and Last-Will availability (the
   silence alert hooks the resulting `unavailable` state on the HA
   side). Broker settings via serial `m`, NVS-stored. HA-side guide:
+  Rev 0.8.0 (2026-12-05) adds a console/graphs bundle on top:
+  full app-name descriptors in the terminal, decoded telemetry
+  lines, a drag-resizable terminal, and per-radio noise-floor
+  history graphs (1h/6h/12h/24h) from a 24 h RAM ring buffer
+  (1 sample/min) served at `/noise`.
   `docs/home-assistant.md`. Telemetry beacons (above) still open.
 
 ## 9. What this firmware is not
@@ -346,7 +351,10 @@ Per received packet, in order:
   and boot guard. First flash attempt boot-looped (ROM flash
   read err 1000 / ets_main.c 371 — bootloader region overwritten;
   bins verified good, app-only upgrade path benched in favour of
-  factory flashes); recovered by erase + factory flash, 0.5.2
+  factory flashes — **superseded 2026-12-05:** the app image had
+  been written at 0x0, overwriting the bootloader; app-only at
+  0x10000 verified with rev 0.8.0 and is the standard upgrade
+  route); recovered by erase + factory flash, 0.5.2
   confirmed running. **Rev 0.5.3** (built 2026-12-02, factory
   1,139,440 B, SHA-256 starts 00b9a198c449f99b): terminal position
   lines render their coordinates as a blue underlined link opening
@@ -383,7 +391,7 @@ Per received packet, in order:
   same day via two GitHub Releases (through Chad's Chrome):
   v0.6.0 (current bin, marked Latest) and archive-0.1.0-0.5.7
   (all 15 earlier bins, incl. the two -app images with the
-  benched-path warning).
+  benched-path warning — superseded 2026-12-05).
 
 ## 12. Test checklist (Stage D acceptance)
 
