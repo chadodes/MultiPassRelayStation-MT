@@ -217,7 +217,10 @@ Per received packet, in order:
   full app-name descriptors in the terminal, decoded telemetry
   lines, a drag-resizable terminal, and per-radio noise-floor
   history graphs (1h/6h/12h/24h) from a 24 h RAM ring buffer
-  (1 sample/min) served at `/noise`.
+  (1 sample/min) served at `/noise`. Rev 0.9.0 (2026-12-05) adds OTA
+  firmware updates: the existing dual app slots (app0/app1 +
+  otadata) host a code-gated web upload (`/update`) and a
+  revert (`/revert`); settings in NVS survive updates.
   `docs/home-assistant.md`. Telemetry beacons (above) still open.
 
 ## 9. What this firmware is not

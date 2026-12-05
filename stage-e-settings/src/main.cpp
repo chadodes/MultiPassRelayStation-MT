@@ -66,6 +66,8 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <PubSubClient.h>
+#include <Update.h>
+#include "esp_ota_ops.h"
 #include <Preferences.h>
 #include <ESPmDNS.h>
 #include "mbedtls/aes.h"
@@ -99,7 +101,7 @@
 // (A=0.1, B=0.2, C=0.3, D=0.4, E=0.5; 1.0.0 = full bridge), patch
 // bumps per build handed to Chad. Release bins are named
 // multipass-stage-<x>-v<rev>.bin.
-#define FW_REV "0.8.0"
+#define FW_REV "0.9.1"
 
 // ---- Meshtastic protocol constants (SPEC.md §2) -------------------------
 // Default public-channel PSK (Meshtastic Channels.h `defaultpsk`).
@@ -941,7 +943,14 @@ static void mqttPublishMessage(const char *side, const char *who,
                                  const char *text);
 static void mqttPublishPosition(const char *side, const char *who,
                                 int32_t latE7, int32_t lonE7);
+
+static uint32_t rebootDueMs = 0;  // set by settings save / OTA; loop() reboots
+
 static void handleNoise();  // defined with the noise service below
+static bool otherSlotValid();
+static void handleUpdateDone();
+static void handleUpdateUpload();
+static void handleRevert();
 
 
 // Decode a meshtastic.Telemetry payload into a one-line summary for
@@ -1205,7 +1214,7 @@ static String stationShortName = "MPAS";
 static char sessionToken[20] = "";
 static uint8_t pinFails = 0;
 static uint32_t pinLockoutUntil = 0;
-static uint32_t rebootDueMs = 0;
+// (rebootDueMs is declared above the OTA block)
 
 static int8_t clampPwr(int v) { return v < -9 ? -9 : (v > 22 ? 22 : v); }
 
@@ -1676,6 +1685,16 @@ static void handleJson()
   j += forwardOn ? "true" : "false";
   j += ",\"freeHeap\":";
   j += ESP.getFreeHeap();
+  j += ",\"heapTotal\":";
+  j += ESP.getHeapSize();
+  j += ",\"ota\":{\"slot\":\"";
+  {
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    j += run ? run->label : "?";
+  }
+  j += "\",\"otherValid\":";
+  j += otherSlotValid() ? "true" : "false";
+  j += "}";
   j += ",\"seenTable\":";
   j += seenStored;
   j += ",\"txQueue\":";
@@ -1854,6 +1873,7 @@ h1 .thin{color:var(--lime)}
 .nfbtns .lab2{font-size:.72rem;letter-spacing:.14em;color:#8FA3C8;text-transform:uppercase;margin-right:2px}
 .nfbtns button{background:transparent;border:1px solid rgba(143,163,200,.35);color:#8FA3C8;border-radius:20px;padding:2px 10px;font-size:.74rem;cursor:pointer}
 .nfbtns button.on{background:var(--lime);color:#0A1428;border-color:var(--lime);font-weight:700}
+#upfile{min-width:320px;flex:1 1 auto;max-width:560px}
 #term .dimline{color:#2E9E57;text-shadow:none}
 #term a.maplink{color:#57B6FF;text-decoration:underline;text-underline-offset:3px;cursor:pointer;text-shadow:0 0 7px rgba(87,182,255,.45)}
 #term a.maplink:hover{color:#9AD4FF}
@@ -1894,7 +1914,7 @@ footer a{color:var(--cyan)}
 <span class="pill on" id="fwdPill">Forwarding</span>
 <span class="pill" id="wifiPill">WiFi &mdash;</span>
 <span class="pill">Uptime <b id="upV">&mdash;</b></span>
-<span class="pill">Heap <b id="heapV">&mdash;</b></span>
+<span class="pill">Heap <b id="heapV">&mdash;</b> <b id="heapP"></b></span>
 <span class="pill">Seen <b id="seenV">&mdash;</b></span>
 </div>
 </header>
@@ -2011,6 +2031,24 @@ footer a{color:var(--cyan)}
 <p class="ex" style="margin-top:10px">Saving stores everything to NVS and reboots the station with the new radio settings. The same preset on both radios is refused.</p>
 </div>
 </section>
+<section class="card termcard">
+<div class="cardhead"><h2>Firmware Update</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">OVER-THE-AIR</span></div>
+<div id="uplock"><p class="ex">Unlock Settings above to update the firmware. An update writes the idle app slot and reboots the station; WiFi, MQTT and radio settings all survive. Use the app-only file (the one ending in -app.bin) from the release page &mdash; not the factory image.</p></div>
+<div id="upview" style="display:none">
+<p class="ex" style="margin-bottom:10px">Running: <b id="upinfo">&mdash;</b></p>
+<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+<input id="upfile" type="file" accept=".bin" class="pinbox" style="letter-spacing:0">
+<button id="upbtn" class="btn lime">Upload &amp; reboot</button>
+<span id="upmsg" class="ex"></span>
+</div>
+<div class="bar" style="margin-top:12px;display:none" id="upbarwrap"><i id="upbar"></i></div>
+<p class="ex" style="margin-top:10px">The image is verified before the boot slot switches &mdash; a bad or interrupted upload leaves the running firmware untouched. The serial cable remains the recovery path.</p>
+<div style="margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap" id="revrow">
+<button id="revbtn" class="btn ghost">Revert to the other slot</button>
+<span id="revmsg" class="ex"></span>
+</div>
+</div>
+</section>
 </div>
 <footer>Stats open on the LAN &middot; settings code-protected &middot; firmware rev <span id="revV">&mdash;</span> &middot; JSON at <a href="/json">/json</a> &middot; Designed by Chad Ringström 2026</footer>
 </div>
@@ -2044,6 +2082,7 @@ async function stats(){
     if(typeof j.uptimeSec==='number'){ upBase=j.uptimeSec; upBaseAt=Date.now(); $('upV').textContent=fmtUp(upBase); }
     else $('upV').textContent=j.uptime;
     $('heapV').textContent=Math.round(j.freeHeap/1024)+' KB';
+    if(j.heapTotal){ const pc=Math.round(j.freeHeap/j.heapTotal*100); const hp=$('heapP'); hp.textContent='('+pc+'% free)'; hp.style.color=pc>=40?'#A9D92B':(pc>=20?'#FFB02E':'#FF6B6B'); }
     $('seenV').textContent=j.seenTable+'/256 \u00B7 Q '+j.txQueue+'/6';
     $('revV').textContent=j.rev;
     setRadio(1,j.radio1); setRadio(2,j.radio2); applySettings(j);
@@ -2103,9 +2142,12 @@ function applySettings(j){
   $('setview').style.display=s.locked?'none':'';
   $('msglock').style.display=s.locked?'':'none';
   $('msgview').style.display=s.locked?'none':'';
+  $('uplock').style.display=s.locked?'':'none';
+  $('upview').style.display=s.locked?'none':'';
   const ls=$('lockstate');
   ls.textContent=s.locked?'LOCKED':'UNLOCKED';
   ls.style.color=s.locked?'':'var(--lime)';
+  if(j.ota){ $('upinfo').textContent='rev '+(j.rev||'?')+' \u00B7 slot '+(j.ota.slot||'?'); $('revrow').style.display=j.ota.otherValid?'':'none'; }
   $('msgAs').textContent='BROADCAST \u00B7 AS '+(s.longName?s.longName.toUpperCase():'!DC47B6D9');
   const sig=[s.radio1.presetId,s.radio2.presetId,s.radio1.txPower,s.radio2.txPower,s.radio1.rxBoost,s.radio2.rxBoost,s.longName,s.shortName].join('|');
   if(!s.locked && sig!==setSig && presets.length){ setSig=sig;
@@ -2200,6 +2242,31 @@ function fetchNoise(){
 fetchNoise();
 setInterval(fetchNoise,30000);
 window.addEventListener('resize',()=>{ drawNf(1); drawNf(2); });
+// Firmware update (rev 0.9.0)
+$('upbtn').onclick=function(){
+  const f=$('upfile').files[0];
+  if(!f){ $('upmsg').textContent='Choose the app-only .bin first.'; return; }
+  if(!/-app\.bin$/.test(f.name) && !confirm('That file name does not end in -app.bin. Upload anyway?')) return;
+  const fd=new FormData(); fd.append('firmware',f,f.name);
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST','/update');
+  $('upbarwrap').style.display=''; $('upbtn').disabled=true; $('upmsg').textContent='Uploading...';
+  xhr.upload.onprogress=function(e){ if(e.lengthComputable){ $('upbar').style.width=Math.round(e.loaded/e.total*100)+'%'; } };
+  xhr.onload=function(){
+    $('upbtn').disabled=false;
+    if(xhr.status===200){ $('upmsg').textContent='Update written and verified - station is rebooting. Give it ~15 s, then refresh.'; $('upbar').style.width='100%'; }
+    else { let m='Update failed ('+xhr.status+').'; try{ m+=' '+JSON.parse(xhr.responseText).error; }catch(_){} $('upmsg').textContent=m; }
+  };
+  xhr.onerror=function(){ $('upbtn').disabled=false; $('upmsg').textContent='Upload interrupted - the running firmware is untouched.'; };
+  xhr.send(fd);
+};
+$('revbtn').onclick=async function(){
+  if(!confirm('Reboot into the firmware in the other slot?')) return;
+  const r=await fetch('/revert',{method:'POST'});
+  const j=await r.json().catch(()=>({}));
+  $('revmsg').textContent = r.ok ? 'Switching slots - rebooting...' : ('Revert failed: '+(j.error||r.status));
+};
+
 // Resizable terminal: drag the bar under it (rev 0.8.0)
 (function(){
   const term=$('term'), grip=$('termgrip');
@@ -2254,6 +2321,9 @@ static void wifiService()
         webServer.on("/json", handleJson);
         webServer.on("/log", handleLog);
         webServer.on("/noise", handleNoise);
+        webServer.on("/update", HTTP_POST, handleUpdateDone,
+                     handleUpdateUpload);
+        webServer.on("/revert", HTTP_POST, handleRevert);
         webServer.on("/unlock", HTTP_POST, handleUnlock);
         webServer.on("/lock", HTTP_POST, handleLock);
         webServer.on("/settings", HTTP_POST, handleSettings);
@@ -2312,6 +2382,92 @@ static void nfHistPush()
   nfHistHead = (nfHistHead + 1) % NF_HIST_N;
   if (nfHistCount < NF_HIST_N)
     nfHistCount++;
+}
+
+// ---- OTA firmware update (rev 0.9.0) ----------------------------------
+// The partition table has two app slots (app0/app1) + otadata: a web
+// upload writes the idle slot, the image is verified, and the
+// bootloader switches on reboot. NVS is never touched, so WiFi /
+// MQTT / presets all survive an update. Both the upload and the
+// revert are gated by the settings code. The serial cable stays
+// the recovery path of last resort.
+static const esp_partition_t *otherAppPartition()
+{
+  return esp_ota_get_next_update_partition(NULL);
+}
+
+static bool otherSlotValid()
+{
+  const esp_partition_t *part = otherAppPartition();
+  if (!part)
+    return false;
+  esp_app_desc_t desc;
+  return esp_ota_get_partition_description(part, &desc) == ESP_OK;
+}
+
+static bool otaError = false;
+
+static void handleUpdateUpload()
+{
+  HTTPUpload &up = webServer.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    otaError = !settingsAuthed();
+    if (!otaError &&
+        !Update.begin(up.totalSize > 0 ? up.totalSize
+                                       : UPDATE_SIZE_UNKNOWN,
+                      U_FLASH)) {
+      otaError = true;
+      Serial.printf("OTA begin failed (code %d)\n",
+                    (int)Update.getError());
+    }
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (!otaError &&
+        Update.write(up.buf, up.currentSize) != up.currentSize)
+      otaError = true;
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (!otaError && !Update.end(true))
+      otaError = true;
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    Update.end();
+    otaError = true;
+  }
+}
+
+static void handleUpdateDone()
+{
+  if (!settingsAuthed()) {
+    webServer.send(403, "application/json", "{\"error\":\"locked\"}");
+    return;
+  }
+  if (otaError || Update.hasError()) {
+    webServer.send(500, "application/json",
+                   "{\"error\":\"update failed, code " +
+                       String((int)Update.getError()) + "\"}");
+    return;
+  }
+  webServer.send(200, "application/json", "{\"ok\":true}");
+  rebootDueMs = millis() + 1500;
+}
+
+static void handleRevert()
+{
+  if (!settingsAuthed()) {
+    webServer.send(403, "application/json", "{\"error\":\"locked\"}");
+    return;
+  }
+  const esp_partition_t *part = otherAppPartition();
+  if (!part || !otherSlotValid()) {
+    webServer.send(400, "application/json",
+                   "{\"error\":\"no firmware in the other slot\"}");
+    return;
+  }
+  if (esp_ota_set_boot_partition(part) != ESP_OK) {
+    webServer.send(500, "application/json",
+                   "{\"error\":\"could not switch boot slot\"}");
+    return;
+  }
+  webServer.send(200, "application/json", "{\"ok\":true}");
+  rebootDueMs = millis() + 1500;
 }
 
 static void handleNoise()

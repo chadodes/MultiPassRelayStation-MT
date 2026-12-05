@@ -1,4 +1,32 @@
-# MultipassRelayStation — Stage E rev 0.8.0 (preset / gain settings)
+# MultipassRelayStation — Stage E rev 0.9.1 (preset / gain settings)
+
+Rev 0.9.0 (2026-12-05) — over-the-air firmware updates. The
+partition table has always had two app slots (app0/app1,
+1,280 KiB each) + otadata, so no migration was needed. A
+Firmware Update card (behind the settings code) accepts the
+app-only .bin, writes the idle slot via the ESP32 Update
+library, verifies it, and reboots into it; NVS settings are
+untouched. A Revert button (shown only when the other slot
+holds a valid image) flips the boot slot back. `/json` reports
+`ota.slot` / `ota.otherValid`. Also carries rev 0.8.1's heap
+percentage in the header pill (lime >= 40% free, amber 20-39%,
+red < 20%). App image 1,112,080 B — ~194 KiB of slot headroom.
+`multipass-stage-e-v0.9.0-app.bin` SHA-256
+d6aebafd902851e1e08982bacd72caa78afcdff9571c5a75861e9ee1a328b69c;
+factory `multipass-stage-e-v0.9.0.bin` SHA-256
+c073471109227b71847dde567f708a4e1457496f0bad9c88389703ce8a36fcfe.
+Confirmed 2026-12-05: 0.9.0 cabled on, then the OTA pipe was
+exercised both directions — uploads populated app1 over the
+air and Revert flipped the boot slot back and forth between
+0.9.0 and 0.9.1 (verified live via /json `ota.slot`).
+
+Rev 0.9.1 (2026-12-05) — widens the OTA file input (the native
+control was squeezed by the PIN-box class, clipping the
+"No file chosen" text). App image 1,112,144 B,
+`multipass-stage-e-v0.9.1-app.bin` SHA-256
+a983f939c99c67d207af5254f29699d455ae38c69f72cf5a42321a245db6d62e.
+Confirmed running; end state app0 = 0.9.1, app1 = 0.9.0 as
+the fallback slot.
 
 Rev 0.8.0 (2026-12-05) — console + graphs feature bundle, built
 after the 0.7.1 soak passed (56+ h, counters reconciling):
