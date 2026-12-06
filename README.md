@@ -84,7 +84,7 @@ both · `s` stats · `r` forwarding on/off · `a` ANSI colour ·
 ## Firmware
 
 Current release: **rev 0.9.1** — OTA firmware updates proven both directions 2026-12-05; app0 = 0.9.1, app1 = 0.9.0 fallback — see
-[Releases](https://github.com/chadodes/MultipassRelayStation/releases)
+[Releases](https://github.com/chadodes/MultiPassRelayStation-MT/releases)
 for the factory bins (plus an archive release with every earlier
 stage build). Each stage of the build is a self-contained
 PlatformIO project in its own folder (`stage-a-sniffer/` …

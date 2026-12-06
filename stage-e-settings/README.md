@@ -1,4 +1,4 @@
-# MultipassRelayStation — Stage E rev 0.9.1 (preset / gain settings)
+# MultiPassRelayStation-MT — Stage E rev 0.9.1 (preset / gain settings)
 
 Rev 0.9.0 (2026-12-05) — over-the-air firmware updates. The
 partition table has always had two app slots (app0/app1,

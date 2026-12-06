@@ -1,6 +1,6 @@
-# MultipassRelayStation — Design Spec v0.2 — DRAFT
+# MultiPassRelayStation-MT — Design Spec v0.2 — DRAFT
 
-Repo name decided 2026-12-01: **MultipassRelayStation** (Chad's pick).
+Repo renamed 2026-12-06: **MultiPassRelayStation-MT** (originally MultipassRelayStation, Chad's pick 2026-12-01).
 
 Drafted 2026-12-01 (Chad's idea, same evening). Status: draft for Chad's
 review — nothing here is locked yet.
