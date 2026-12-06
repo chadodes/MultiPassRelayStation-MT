@@ -264,3 +264,4 @@ the other slot → boot it. Storing validates the upload
 factory images are refused. The store also restores one-tap
 switching after a normal update overwrites the partner's
 slot.
+Rev 0.11.1: loader hostname is now meshtoy.local (mDNS + DHCP), per MeshToys spec 6.5.
