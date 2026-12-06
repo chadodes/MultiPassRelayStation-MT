@@ -102,7 +102,7 @@
 // (A=0.1, B=0.2, C=0.3, D=0.4, E=0.5; 1.0.0 = full bridge), patch
 // bumps per build handed to Chad. Release bins are named
 // multipass-stage-<x>-v<rev>.bin.
-#define FW_REV "0.11.3"
+#define FW_REV "0.12.2"
 
 // ---- Meshtastic protocol constants (SPEC.md §2) -------------------------
 // Default public-channel PSK (Meshtastic Channels.h `defaultpsk`).
@@ -952,9 +952,11 @@ static bool otherSlotValid();
 static void handleUpdateDone();
 static void handleUpdateUpload();
 static void handleRevert();
-static void handleStoreUpload();
-static void handleStoreDone();
 static void handleSwitch();
+static void handleEscrow();
+static void handleFlashPage();
+static void handleFlashUploadDone();
+static void handleFlashUploadData();
 static void handleToys();
 static void handleToysRefresh();
 static void handleToyDownload();
@@ -1197,6 +1199,84 @@ static void decodeAndLog(const char *sideTag, uint32_t from, uint32_t to,
 static WebServer webServer(80);
 static Preferences prefs;
 static String wifiSsid, wifiPass;
+
+// ---- WiFi credential escrow (MeshToys SPEC 6.7) ---------------------------
+// The shared NVS namespace "meshtoy" (keys wssid/wpass) lets any
+// MeshToys firmware on this board adopt WiFi credentials set by any
+// other. This station mirrors its own creds there once connected
+// (once per boot) and adopts from it on boot when it has none.
+static bool escrowPresent()
+{
+  Preferences p;
+  if (!p.begin("meshtoy", true)) return false;
+  bool has = p.getString("wssid", "").length() > 0;
+  p.end();
+  return has;
+}
+
+static void escrowWrite(const String &ssid, const String &pass)
+{
+  Preferences p;
+  if (!p.begin("meshtoy", false)) return;
+  p.putString("wssid", ssid);
+  p.putString("wpass", pass);
+  p.end();
+}
+
+static void escrowMirrorOnce()
+{
+  static bool done = false;
+  if (done) return;
+  done = true;
+  if (wifiSsid.length() == 0) return;
+  Preferences p;
+  if (!p.begin("meshtoy", false)) return;
+  String curS = p.getString("wssid", "");
+  String curP = p.getString("wpass", "");
+  if (curS != wifiSsid || curP != wifiPass) {
+    p.putString("wssid", wifiSsid);
+    p.putString("wpass", wifiPass);
+    Serial.println(F("Multipass: mirrored WiFi credentials into the "
+                     "meshtoy escrow"));
+  }
+  p.end();
+}
+
+// Boot adoption: own "multipass" creds empty -> try the escrow, then
+// the MeshCore station's namespace ("multipassmc" ssid/pass). Adopted
+// creds are saved into "multipass", so this runs once.
+static void adoptWifiCreds()
+{
+  if (wifiSsid.length() > 0) return;
+  String s, p;
+  {
+    Preferences q;
+    if (q.begin("meshtoy", true)) {
+      s = q.getString("wssid", "");
+      p = q.getString("wpass", "");
+      q.end();
+    }
+  }
+  if (!s.length()) {
+    Preferences q;
+    if (q.begin("multipassmc", true)) {
+      s = q.getString("ssid", "");
+      p = q.getString("pass", "");
+      q.end();
+    }
+  }
+  if (!s.length()) return;
+  wifiSsid = s;
+  wifiPass = p;
+  Preferences q;
+  if (q.begin("multipass", false)) {
+    q.putString("wssid", s);
+    q.putString("wpass", p);
+    q.end();
+  }
+  Serial.println(F("Multipass: adopted WiFi credentials from the "
+                   "MeshToys escrow"));
+}
 static String mqttHost, mqttUser, mqttPass;
 static uint16_t mqttPort = 1883;
 static bool mqttUp = false;
@@ -1731,6 +1811,8 @@ static void handleJson()
   j += "\",\"rssi\":";
   j += WiFi.RSSI();
   j += "}";
+  j += ",\"escrow\":";
+  j += escrowPresent() ? "true" : "false";
   j += ",\"mqtt\":{\"broker\":\"";
   j += mqttHost;
   j += "\",\"connected\":";
@@ -2082,20 +2164,18 @@ footer a{color:var(--cyan)}
 <div style="margin-top:14px;border-top:1px solid #24457F;padding-top:12px">
 <p class="ex" style="margin-bottom:10px">Protocol switch: <b id="swinfo">&mdash;</b></p>
 <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-<input id="swfile" type="file" accept=".bin" class="pinbox" style="letter-spacing:0;min-width:320px;flex:1 1 auto;max-width:560px">
-<button id="swstore" class="btn">Store partner image</button>
 <button id="swbtn" class="btn lime">Switch</button>
 <span id="swmsg" class="ex"></span>
 </div>
-<div class="bar" style="margin-top:12px;display:none" id="swbarwrap"><i id="swbar"></i></div>
-<p class="ex" style="margin-top:10px">The partner firmware lives on this board &mdash; in the other app slot or in the on-board store &mdash; so switching needs no internet, no NAS and no files at hand. Storing is a one-time seeding per side, and the store restores one-tap switching after an update overwrites the partner's slot.</p>
+<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+<p class="ex" style="margin-top:10px">The other firmware lives in the other app slot on this board, so switching needs no internet, no NAS and no files at hand. Marketplace downloads install straight into that slot; if an update overwrites it, just download the toy again. Manual route: <a href="/flash" style="color:var(--cyan)">flash an app image directly</a> (unlock first).</p>
 </div>
 </div>
 </section>
 </div>
 <section class="card">
 <div class="cardhead"><h2>Marketplace</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">MESHTOYS</span></div>
-<div id="mplock"><p class="ex">Unlock Settings above to browse the MeshToys catalog. Downloads are verified (size, SHA-256, identity marker, image structure) and staged in the on-board store; installing writes the idle app slot only.</p></div>
+<div id="mplock"><p class="ex">Unlock Settings above to browse the MeshToys catalog. Downloads are verified (size, SHA-256, identity marker, image structure) and written straight into the idle app slot; Switch boots it.</p></div>
 <div id="mpview" style="display:none">
 <p class="ex" id="mpinfo">Catalog not loaded yet.</p>
 <div id="mptoys"></div>
@@ -2256,12 +2336,13 @@ $('savebtn').onclick=async function(){ const np=$('newpin').value.trim();
   }catch(e){ $('savemsg').textContent='Request failed.'; } };
 knobWire(1); knobWire(2);
 let mpTimer=null;
+var mpAutoId=null;
 function verNewer(a,b){ const pa=a.split('.'), pb=b.split('.'); for(let i=0;i<4;i++){ const x=parseInt(pa[i]||'0'), y=parseInt(pb[i]||'0'); if(x!==y) return x>y; } return false; }
-async function loadToys(){ try{ const j=await (await fetch('/toys')).json(); renderToys(j); }catch(e){} }
+async function loadToys(){ try{ const j=await (await fetch('/toys')).json(); renderToys(j); const dl=j.download||{}; if(mpAutoId && dl.state==='done' && dl.id===mpAutoId){ mpAutoId=null; $('mpmsg').textContent='Update installed - switching...'; doSwitch('mpmsg'); } else if(mpAutoId && dl.state==='error'){ mpAutoId=null; } }catch(e){} }
 function renderToys(j){
   const info=$('mpinfo'), box=$('mptoys'); if(!info||!box) return;
   if(j.error) info.textContent='Catalog: '+j.error;
-  else if(j.fetched) info.textContent='Catalog from the MeshToys repo'+(j.updated?(' (updated '+j.updated+')'):'')+'. Downloads verify against the catalog, stage into the on-board store, and install to the idle slot via Protocol switch.';
+  else if(j.fetched) info.textContent='Catalog from the MeshToys repo'+(j.updated?(' (updated '+j.updated+')'):'')+'. Downloads verify against the catalog and write straight into the idle app slot; boot the result with Switch to Image in the Firmware card.';
   else info.textContent='No catalog cached yet - tap Refresh catalog (needs internet).';
   const dl=j.download||{state:'idle'};
   const busy=(dl.state==='start'||dl.state==='stream');
@@ -2276,23 +2357,24 @@ function renderToys(j){
     if(t.status==='running'){ st.textContent='Running now'; st.style.color='var(--lime)'; if(t.update) st.textContent='Running now \u00B7 update v'+t.version; }
     else if(t.status==='installed'){ st.textContent='In the other slot (rev '+t.installedRev+')'+(t.update?' \u00B7 update v'+t.version:''); st.style.color='var(--cyan)'; }
     else { st.textContent='Not installed'; st.style.color='var(--mut)'; }
-    if(t.staged){ st.textContent+=' \u00B7 staged in store'; }
     h.appendChild(st); d.appendChild(h);
     const ds=document.createElement('p'); ds.className='ex'; ds.textContent=t.desc; d.appendChild(ds);
-    const b=document.createElement('button'); b.className='btn'; b.textContent=(t.status==='installed'&&t.update)?'Download update':'Download';
+    const b=document.createElement('button'); b.className='btn'; b.textContent=(t.status==='running'&&t.update)?('Update to v'+t.version):((t.status==='installed'&&t.update)?'Download update':'Download');
     b.disabled=busy;
-    b.onclick=function(){ dlToy(t.id); };
+    b.onclick=function(){ if(t.status==='running'&&t.update) updToy(t.id); else dlToy(t.id); };
     d.appendChild(b);
+    if(t.status==='installed'){ const lb=document.createElement('button'); lb.className='btn lime'; lb.textContent='Launch'; lb.style.marginLeft='8px'; lb.disabled=busy; lb.onclick=function(){ if(!confirm('Launch '+t.name+' v'+t.installedRev+'? The board reboots into it; this firmware stays in its slot as the way back.')) return; withEscrow().then(function(ok){ if(!ok){ $('mpmsg').textContent='WiFi credentials are needed so the launched firmware can come back online.'; return; } $('mpmsg').textContent='Launching '+t.name+'...'; doSwitch('mpmsg'); }); }; d.appendChild(lb); }
     box.appendChild(d);
   });
   const bw=$('mpbarwrap'), bar=$('mpbar');
   if(busy){ bw.style.display=''; const pct=dl.total?Math.floor(100*dl.received/dl.total):0; bar.style.width=pct+'%'; $('mpmsg').textContent='Downloading '+(dl.id||'')+' \u2026 '+pct+'%'; if(!mpTimer) mpTimer=setInterval(loadToys,2000); }
   else { bw.style.display='none'; if(mpTimer){ clearInterval(mpTimer); mpTimer=null; }
     if(dl.state==='error') $('mpmsg').textContent='Download failed: '+(dl.error||'unknown');
-    else if(dl.state==='done') $('mpmsg').textContent='Downloaded and verified - staged in the store. Use Protocol switch in the Firmware card to install it.'; }
+    else if(dl.state==='done') $('mpmsg').textContent='Downloaded, verified and installed in the other slot - Switch to Image in the Firmware card boots it.'; }
 }
 async function dlToy(id){ $('mpmsg').textContent='Starting download\u2026'; try{ const r=await post('/toy-download',{id:id}); if(r.ok){ if(!mpTimer) mpTimer=setInterval(loadToys,2000); loadToys(); } else $('mpmsg').textContent=r.error||'Could not start the download.'; }catch(e){ $('mpmsg').textContent='Request failed.'; } }
-$('mprefresh').onclick=async function(){ $('mpmsg').textContent='Fetching catalog\u2026'; try{ const r=await post('/toys-refresh',{}); if(r.ok){ $('mpmsg').textContent='Catalog refreshed.'; loadToys(); } else $('mpmsg').textContent=r.error||'Refresh failed.'; }catch(e){ $('mpmsg').textContent='Request failed (needs internet).'; } };
+async function updToy(id){ if(!(await withEscrow())){ $('mpmsg').textContent='WiFi credentials are needed so the updated firmware can come back online.'; return; } mpAutoId=id; dlToy(id); }
+$('mprefresh').onclick=async function(){ $('mpmsg').textContent='Fetching catalog\u2026'; try{ const r=await post('/toys-refresh',{}); if(r.ok){ $('mpmsg').textContent='Catalog refreshed.'; loadToys(); } else $('mpmsg').textContent=r.error||'Refresh failed.'; }catch(e){ $('mpmsg').textContent='Request failed — the device did not answer. Try again.'; } };
 loadToys();
 stats(); traffic(); setInterval(stats,5000); setInterval(traffic,2500);
 // Noise floor history graphs (rev 0.8.0)
@@ -2340,31 +2422,53 @@ window.addEventListener('resize',()=>{ drawNf(1); drawNf(2); });
 // Firmware update (rev 0.9.0)
 
 var PARTNER_NAME="MeshCore";
+var mpEscrow=false;
+async function withEscrow(){ if(mpEscrow) return true; var sd=prompt('WiFi network name (SSID) for the firmware you are switching to - saved on the board so it can come back online:'); if(!sd) return false; var pw=prompt('WiFi password for '+sd+':')||''; try{ const r=await post('/escrow',{ssid:sd,pass:pw}); if(r.ok){ mpEscrow=true; return true; } }catch(e){} return false; }
 function renderPartner(j){
   var p=j.partner||{}; var txt;
   if(p.slotPartner) txt=PARTNER_NAME+" rev "+p.slotRev+" is in the other slot \u2014 switching is just a boot flip.";
-  else if(p.stored) txt=PARTNER_NAME+" rev "+(p.storedRev||"?")+" is stored on this board ("+Math.round(p.storedSize/1024)+" KB) \u2014 switching will flash it into the other slot.";
   else if(p.slotValid) txt="The other slot holds a valid firmware (an older build with no marker) \u2014 switching will boot it.";
-  else txt="No partner firmware found yet \u2014 store the "+PARTNER_NAME+" station's -app.bin here once.";
+  else txt="Nothing bootable in the other slot yet - a Marketplace download or the manual flash page puts a firmware there.";
   var si=$("swinfo"); if(si) si.textContent=txt;
-  var sb=$("swbtn"); if(sb){ sb.textContent="Switch to "+PARTNER_NAME; sb.disabled=!(p.slotPartner||p.slotValid||p.stored); }
+  var sb=$("swbtn"); if(sb){ sb.textContent="Switch to Image"; sb.disabled=!(p.slotPartner||p.slotValid); }
+  mpEscrow=!!j.escrow;
 }
-$("swstore").onclick=function(){
-  var f=$("swfile").files[0]; if(!f){ $("swmsg").textContent="Choose the partner -app.bin first."; return; }
-  var fd=new FormData(); fd.append("firmware",f);
-  var xhr=new XMLHttpRequest(); xhr.open("POST","/store-partner");
-  $("swbarwrap").style.display="";
-  xhr.upload.onprogress=function(e){ if(e.lengthComputable) $("swbar").style.width=Math.round(e.loaded*100/e.total)+"%"; };
-  xhr.onload=function(){ try{ var j=JSON.parse(xhr.responseText); $("swmsg").textContent=j.ok?"Partner image stored on board.":(j.error||"store failed"); }catch(e){ $("swmsg").textContent="Store failed ("+xhr.status+")."; } stats(); };
-  xhr.onerror=function(){ $("swmsg").textContent="Upload error."; };
-  xhr.send(fd);
-};
+function sigNow(cb){ fetch("/json").then(function(r){ return r.json(); }).then(function(j){ cb(j?((j.toy||j.station||"")+"/"+(j.rev||"")):"", j?(j.uptimeSec||0):-1); }).catch(function(){ cb("",-1); }); }
+function verdict(el,sig0,up0){
+  var t0=Date.now(), down=false, tries=0;
+  var iv=setInterval(function(){
+    tries++;
+    fetch("/json").then(function(r){ return r.json(); }).then(function(j){
+      var sig=(j.toy||j.station||"")+"/"+(j.rev||""), el2=Math.round((Date.now()-t0)/1000);
+      if(sig!==sig0 || (up0>=0 && j.uptimeSec<up0) || (down && j.uptimeSec<el2+20)){
+        clearInterval(iv);
+        var nm=(j.station||j.toy||"the other firmware")+" rev "+(j.rev||"?"), cd=3;
+        $(el).textContent="Switched \u2014 now running "+nm+". Reloading in "+cd+"\u2026";
+        var iv2=setInterval(function(){ cd--; if(cd<=0){ clearInterval(iv2); location.reload(); } else $(el).textContent="Switched \u2014 now running "+nm+". Reloading in "+cd+"\u2026"; },1000);
+      }
+      else if(tries>=12){ clearInterval(iv); $(el).textContent="Still on this firmware \u2014 the switch did not take. Try again."; }
+    }).catch(function(){ down=true; if(tries>=16){ clearInterval(iv); $(el).textContent="The device did not come back \u2014 check it on the serial console."; } });
+  },1500);
+}
+function doSwitch(el){
+  $(el).textContent="Switching...";
+  sigNow(function(sig0,up0){
+    fetch("/switch",{method:"POST"}).then(function(r){ return r.text().then(function(t){ return {st:r.status,t:t}; }); }).catch(function(){ return {st:0,t:""}; }).then(function(res){
+      if(res.st===403){ $(el).textContent="Switch refused - settings are locked. Unlock first."; return; }
+      if(res.st>=400){ var m="Switch failed (HTTP "+res.st+")."; try{ m=JSON.parse(res.t).error||m; }catch(e){} $(el).textContent=m; return; }
+      $(el).textContent="Switch sent - waiting for the device to come back...";
+      verdict(el,sig0,up0);
+    });
+  });
+}
 $("swbtn").onclick=function(){
-  if(!confirm("Switch this station to "+PARTNER_NAME+"? It reboots into the other firmware; this one stays in its slot as the way back.")) return;
-  fetch("/switch",{method:"POST"}).then(function(r){return r.json()}).then(function(j){
-    $("swmsg").textContent=j.ok?("Switching \u2014 rebooting into "+PARTNER_NAME+"\u2026"):(j.error||"switch failed");
-  }).catch(function(){ $("swmsg").textContent="Switching \u2014 rebooting\u2026"; });
+  if(!confirm("Switch to the image in the other slot? It reboots into the other firmware; this one stays in its slot as the way back.")) return;
+  withEscrow().then(function(ok){
+    if(!ok){ $("swmsg").textContent="WiFi credentials are needed so the other firmware can come back online."; return; }
+    doSwitch("swmsg");
+  });
 };
+
 
 $('upbtn').onclick=function(){
   const f=$('upfile').files[0];
@@ -2383,12 +2487,18 @@ $('upbtn').onclick=function(){
   xhr.onerror=function(){ $('upbtn').disabled=false; $('upmsg').textContent='Upload interrupted - the running firmware is untouched.'; };
   xhr.send(fd);
 };
-$('revbtn').onclick=async function(){
-  if(!confirm('Reboot into the firmware in the other slot?')) return;
-  const r=await fetch('/revert',{method:'POST'});
-  const j=await r.json().catch(()=>({}));
-  $('revmsg').textContent = r.ok ? 'Switching slots - rebooting...' : ('Revert failed: '+(j.error||r.status));
+$("revbtn").onclick=function(){
+  if(!confirm("Reboot into the firmware in the other slot?")) return;
+  $("revmsg").textContent="Switching slots\u2026";
+  sigNow(function(sig0,up0){
+    fetch("/revert",{method:"POST"}).then(function(r){ return r.text().then(function(t){ return {st:r.status,t:t}; }); }).catch(function(){ return {st:0,t:""}; }).then(function(res){
+      if(res.st>=400){ var m="Revert failed (HTTP "+res.st+")."; try{ m=JSON.parse(res.t).error||m; }catch(e){} $("revmsg").textContent=m; return; }
+      $("revmsg").textContent="Switch sent \u2014 waiting for the device to come back\u2026";
+      verdict("revmsg",sig0,up0);
+    });
+  });
 };
+
 
 // Resizable terminal: drag the bar under it (rev 0.8.0)
 (function(){
@@ -2448,7 +2558,10 @@ static void wifiService()
         webServer.on("/update", HTTP_POST, handleUpdateDone,
                      handleUpdateUpload);
         webServer.on("/revert", HTTP_POST, handleRevert);
-        webServer.on("/store-partner", HTTP_POST, handleStoreDone, handleStoreUpload);
+        webServer.on("/escrow", HTTP_POST, handleEscrow);
+        webServer.on("/flash", handleFlashPage);
+        webServer.on("/flash-upload", HTTP_POST, handleFlashUploadDone,
+                     handleFlashUploadData);
         webServer.on("/switch", HTTP_POST, handleSwitch);
         webServer.on("/toys", handleToys);
         webServer.on("/toys-refresh", HTTP_POST, handleToysRefresh);
@@ -2470,6 +2583,7 @@ static void wifiService()
       configTime(0, 0, "pool.ntp.org", "time.nist.gov");
       MDNS.begin("meshtoy");
       webRunning = true;
+      escrowMirrorOnce();
       Serial.print(F("WiFi connected — dashboard at http://"));
       Serial.print(WiFi.localIP());
       Serial.println(F("/ (or http://multipass.local/)"));
@@ -2538,6 +2652,104 @@ static bool otaError = false;
 
 
 // ===================== protocol switch (partner firmware) =============
+// A standalone app image is self-delimiting: walk the segment table
+// and confirm the computed length matches the image size. A factory
+// image fails (its first image is the ~40 KB bootloader). Reading
+// back from a flash partition - used to verify a direct-to-slot
+// download after Update.end().
+static bool partitionImageOk(const esp_partition_t *part, uint32_t imgSize)
+{
+  if (!part || imgSize < 64 || imgSize > part->size) return false;
+  uint8_t hdr[24];
+  if (esp_partition_read(part, 0, hdr, sizeof(hdr)) != ESP_OK) return false;
+  if (hdr[0] != 0xE9) return false;
+  int segs = hdr[1];
+  if (segs < 1 || segs > 32) return false;
+  uint32_t len = 24, off = 24;
+  for (int i = 0; i < segs; i++) {
+    uint8_t sh[8];
+    if (esp_partition_read(part, off, sh, sizeof(sh)) != ESP_OK) return false;
+    uint32_t slen = sh[4] | (sh[5] << 8) | (sh[6] << 16) | ((uint32_t)sh[7] << 24);
+    len += 8 + slen;
+    if (len > imgSize) return false;
+    off += 8 + slen;
+  }
+  len += 1;
+  len = (len + 15) & ~15u;
+  if (hdr[23]) len += 32;
+  return imgSize >= len && imgSize - len <= 64;
+}
+
+// Incremental version of the same segment walk, fed chunk by chunk -
+// used by the /flash upload so the image structure is fully validated
+// BEFORE Update.end() commits the slot.
+struct ImgWalk {
+  uint8_t hdr[24];
+  size_t hdrHave = 0;
+  int segsLeft = -1;
+  uint8_t sh[8];
+  size_t shHave = 0;
+  uint32_t segLeft = 0;
+  uint32_t computed = 0;
+  bool hashAppended = false;
+  bool bad = false;
+
+  void feed(const uint8_t *p, size_t n)
+  {
+    while (n > 0 && !bad) {
+      if (segsLeft < 0) {
+        size_t take = sizeof(hdr) - hdrHave;
+        if (take > n) take = n;
+        memcpy(hdr + hdrHave, p, take);
+        hdrHave += take; p += take; n -= take;
+        if (hdrHave == sizeof(hdr)) {
+          if (hdr[0] != 0xE9 || hdr[1] < 1 || hdr[1] > 32) { bad = true; return; }
+          segsLeft = hdr[1];
+          hashAppended = hdr[23] != 0;
+          computed = sizeof(hdr);
+        }
+      } else if (segLeft > 0) {
+        size_t take = segLeft;
+        if (take > n) take = n;
+        segLeft -= (uint32_t)take; p += take; n -= take;
+      } else if (segsLeft > 0) {
+        size_t take = sizeof(sh) - shHave;
+        if (take > n) take = n;
+        memcpy(sh + shHave, p, take);
+        shHave += take; p += take; n -= take;
+        if (shHave == sizeof(sh)) {
+          segLeft = sh[4] | (sh[5] << 8) | (sh[6] << 16) | ((uint32_t)sh[7] << 24);
+          computed += 8 + segLeft;
+          if (computed > 1310720) { bad = true; return; }
+          segsLeft--;
+          shHave = 0;
+        }
+      } else {
+        return;
+      }
+    }
+  }
+
+  bool valid(uint32_t received) const
+  {
+    if (bad || segsLeft != 0 || segLeft != 0 || shHave != 0) return false;
+    uint32_t len = computed + 1;
+    len = (len + 15) & ~15u;
+    if (hashAppended) len += 32;
+    return received >= len && received - len <= 64;
+  }
+};
+
+// Update.end() points the boot config at the freshly written slot.
+// Installs here are two-step by design (write, then Switch), so put
+// the boot config back on the running firmware right away; /switch
+// flips it again when the user asks.
+static void restoreBootToRunning()
+{
+  const esp_partition_t *run = esp_ota_get_running_partition();
+  if (run) esp_ota_set_boot_partition(run);
+}
+
 // The two Multipass firmwares share this board and partition table.
 // Each image carries a marker string ("multipass-proto:<name>
 // rev:<rev>"). The idle app slot and the on-board SPIFFS store are
@@ -2666,54 +2878,6 @@ static void partnerScan(bool force)
   }
 }
 
-static File storeFile;
-static bool storeError = false;
-static void handleStoreUpload()
-{
-  HTTPUpload &up = webServer.upload();
-  if (up.status == UPLOAD_FILE_START) {
-    storeError = !settingsAuthed();
-    if (!storeError) {
-      storeFile = SPIFFS.open(PARTNER_TMP, "w");
-      if (!storeFile) storeError = true;
-    }
-  } else if (up.status == UPLOAD_FILE_WRITE) {
-    if (!storeError && storeFile) {
-      if (storeFile.write(up.buf, up.currentSize) != up.currentSize)
-        storeError = true;
-    }
-  } else if (up.status == UPLOAD_FILE_END) {
-    if (storeFile) storeFile.close();
-  }
-}
-
-static void handleStoreDone()
-{
-  if (!settingsAuthed()) {
-    webServer.send(403, "application/json", "{\"error\":\"locked\"}");
-    return;
-  }
-  bool ok = false;
-  if (!storeError && SPIFFS.exists(PARTNER_TMP)) {
-    File f = SPIFFS.open(PARTNER_TMP, "r");
-    if (f) {
-      String rev;
-      ok = fileImageOk(f, f.size()) && scanFileMarker(f, rev);
-      f.close();
-    }
-  }
-  if (!ok) {
-    SPIFFS.remove(PARTNER_TMP);
-    webServer.send(400, "application/json",
-                   "{\"error\":\"not the partner app image - use its -app.bin file\"}");
-    return;
-  }
-  SPIFFS.remove(PARTNER_FILE);
-  SPIFFS.rename(PARTNER_TMP, PARTNER_FILE);
-  pScanMs = 0;
-  webServer.send(200, "application/json", "{\"ok\":true}");
-}
-
 static void handleSwitch()
 {
   if (!settingsAuthed()) {
@@ -2731,28 +2895,6 @@ static void handleSwitch()
     }
     return;
   }
-  if (pStored) {
-    File f = SPIFFS.open(PARTNER_FILE, "r");
-    if (f) {
-      size_t sz = f.size();
-      bool ok = Update.begin(sz, U_FLASH);
-      static uint8_t buf[1024];
-      while (ok && f.available()) {
-        size_t n = f.read(buf, sizeof(buf));
-        if (Update.write(buf, n) != n) ok = false;
-      }
-      f.close();
-      if (ok && Update.end(true)) {
-        webServer.send(200, "application/json", "{\"ok\":true}");
-        rebootDueMs = millis() + 1500;
-        return;
-      }
-      Update.abort();
-    }
-    webServer.send(500, "application/json",
-                   "{\"error\":\"flash from store failed - current firmware untouched\"}");
-    return;
-  }
   if (other && otherSlotValid()) {
     if (esp_ota_set_boot_partition(other) == ESP_OK) {
       webServer.send(200, "application/json", "{\"ok\":true}");
@@ -2763,16 +2905,17 @@ static void handleSwitch()
     return;
   }
   webServer.send(400, "application/json",
-                 "{\"error\":\"no partner firmware in the other slot or the on-board store\"}");
+                 "{\"error\":\"no partner firmware in the other slot\"}");
 }
 
 
 // ---- MeshToys marketplace client (MeshToys SPEC v0.1, section 6) -------
-// Browses the toys.json catalog from the MeshToys repo, downloads a toy
-// into the shared on-board store (the same file the protocol switcher
-// stages into), verifies it (size, SHA-256, image structure, identity
-// marker + rev) and leaves install to the existing Switch flow, which
-// only ever writes the idle slot.
+// Browses the toys.json catalog from the MeshToys repo and downloads
+// a toy DIRECTLY into the idle app slot (rev 0.12.0, the MeshToys
+// direct-slot model the toys already use): size + SHA-256 are checked
+// before the slot commits, the written slot is read back for the
+// structure walk and identity marker, and the boot config is restored
+// to the running firmware - Switch performs the real flip.
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include "mbedtls/sha256.h"
@@ -3012,23 +3155,189 @@ static ToyEntry *gDlToy = nullptr;
 static WiFiClientSecure gDlSec;
 static HTTPClient gDlHttp;
 static WiFiClient *gDlStream = nullptr;
-static File gDlFile;
 static mbedtls_sha256_context gDlSha;
+
+// ---- credential escrow endpoint (SPEC 6.7, session required) --------------
+static void handleEscrow()
+{
+  if (!settingsAuthed()) {
+    webServer.send(403, "application/json", "{\"error\":\"locked\"}");
+    return;
+  }
+  String ssid = webServer.arg("ssid");
+  String pass = webServer.arg("pass");
+  if (!ssid.length()) {
+    webServer.send(400, "application/json", "{\"error\":\"ssid required\"}");
+    return;
+  }
+  escrowWrite(ssid, pass);
+  webServer.send(200, "application/json", "{\"ok\":true}");
+}
+
+// ---- /flash: manual OTA back door (SPEC 6.8, PIN-gated) ---------------------
+static bool gUpOk = false;
+static String gUpError;
+static uint32_t gUpReceived = 0;
+static ImgWalk gUpWalk;
+static bool gUpActive = false;
+
+static void flashAbort(const String &why)
+{
+  if (Update.isRunning()) Update.abort();
+  gUpActive = false;
+  if (!gUpError.length()) gUpError = why;
+}
+
+static void handleFlashUploadData()
+{
+  HTTPUpload &up = webServer.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    gUpOk = false;
+    gUpError = "";
+    gUpReceived = 0;
+    gUpWalk = ImgWalk();
+    gUpActive = false;
+    if (!settingsAuthed()) {
+      gUpError = "locked - unlock Settings on the main page first";
+      return;
+    }
+    if (gDlState == DL_START || gDlState == DL_STREAM) {
+      gUpError = "a marketplace download is running";
+      return;
+    }
+    const esp_partition_t *other = otherAppPartition();
+    const esp_partition_t *upd = esp_ota_get_next_update_partition(nullptr);
+    if (!other || !upd || upd != other) {
+      gUpError = "no idle slot available";
+      return;
+    }
+    if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+      gUpError = "cannot start the slot write";
+      return;
+    }
+    gUpActive = true;
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (!gUpActive) return;
+    const esp_partition_t *other = otherAppPartition();
+    if (gUpReceived == 0 && up.currentSize > 0 && up.buf[0] != 0xE9) {
+      flashAbort("not an ESP32 app image (bad magic byte)");
+      return;
+    }
+    if (!other || gUpReceived + up.currentSize > other->size) {
+      flashAbort("image is larger than the idle slot");
+      return;
+    }
+    gUpWalk.feed(up.buf, up.currentSize);
+    if (gUpWalk.bad) {
+      flashAbort("image structure check failed");
+      return;
+    }
+    if (Update.write(up.buf, up.currentSize) != up.currentSize) {
+      flashAbort("slot write failed");
+      return;
+    }
+    gUpReceived += up.currentSize;
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (!gUpActive) return;
+    gUpActive = false;
+    if (!gUpWalk.valid(gUpReceived)) {
+      flashAbort("image structure check failed");
+      return;
+    }
+    if (!Update.end(true)) {
+      restoreBootToRunning();
+      gUpError = "slot commit failed";
+      return;
+    }
+    restoreBootToRunning();  // booting it is /switch's job, not the upload's
+    gUpOk = true;
+  } else if (up.status == UPLOAD_FILE_ABORTED) {
+    flashAbort("upload aborted");
+  }
+}
+
+static String flashPageHead()
+{
+  return String(
+      "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+      "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+      "<title>Manual flash - MeshToys</title><style>"
+      "body{margin:0;font-family:system-ui,sans-serif;background:#0A1120;color:#E8EEF7}"
+      ".w{max-width:640px;margin:0 auto;padding:18px 14px}"
+      ".c{background:#101A30;border:1px solid #24457F;border-radius:14px;padding:14px 16px}"
+      "p{color:#8FA3C8;line-height:1.55}"
+      ".btn{background:#A9D92B;color:#0A1120;border:0;font-weight:800;padding:8px 16px;border-radius:8px;cursor:pointer}"
+      "a{color:#2BB7C6}</style></head><body><div class=\"w\">");
+}
+
+static void handleFlashPage()
+{
+  if (!settingsAuthed()) {
+    String h = flashPageHead();
+    h += "<section class=\"c\"><h2 style=\"margin-top:0\">Locked</h2>"
+         "<p>The manual flash page needs the settings code - unlock "
+         "Settings on the <a href=\"/\">main page</a> first, then come "
+         "back.</p></section></div></body></html>";
+    webServer.send(403, "text/html", h);
+    return;
+  }
+  const esp_partition_t *other = otherAppPartition();
+  String slot = other ? String(other->label) : String("?");
+  String kb = other ? String(other->size / 1024) : String("0");
+  String h = flashPageHead();
+  h += "<section class=\"c\"><h2 style=\"margin-top:0\">Manual flash (back door)</h2>"
+       "<p>This writes the chosen file <b>directly into the idle app slot (" +
+       slot + ", " + kb +
+       " KB)</b>, bypassing the marketplace: no catalog, marker or profile "
+       "checks - only a structurally valid ESP32 app image that fits the slot. "
+       "The running firmware is not touched; afterwards boot the new image "
+       "with Switch on the <a href=\"/\">main page</a>.</p>"
+       "<form method=\"POST\" action=\"/flash-upload\" enctype=\"multipart/form-data\">"
+       "<p><input type=\"file\" name=\"firmware\" accept=\".bin\"></p>"
+       "<p><button class=\"btn\" type=\"submit\">Upload &amp; write idle slot</button></p>"
+       "</form></section></div></body></html>";
+  webServer.send(200, "text/html", h);
+}
+
+static void handleFlashUploadDone()
+{
+  if (!settingsAuthed()) {
+    webServer.send(403, "application/json", "{\"error\":\"locked\"}");
+    return;
+  }
+  const esp_partition_t *other = otherAppPartition();
+  String slot = other ? String(other->label) : String("?");
+  String h = flashPageHead();
+  if (gUpOk) {
+    h += "<section class=\"c\"><h2 style=\"margin-top:0\">Written to " + slot +
+         "</h2><p>" + String(gUpReceived) +
+         " bytes written to the idle slot and structure-checked. Boot it with "
+         "Switch on the <a href=\"/\">main page</a>.</p></section>";
+  } else {
+    h += "<section class=\"c\"><h2 style=\"margin-top:0\">Flash failed</h2><p>" +
+         jsonEscape(gUpError.length() ? gUpError : String("no file received")) +
+         ". The running firmware is untouched.</p>"
+         "<p><a href=\"/flash\">Try again</a></p></section>";
+  }
+  h += "</div></body></html>";
+  webServer.send(200, "text/html", h);
+}
+
 
 static void dlFail(const String &why)
 {
-  if (gDlState == DL_STREAM) mbedtls_sha256_free(&gDlSha);
+  if (gDlState == DL_STREAM) {
+    mbedtls_sha256_free(&gDlSha);
+    if (Update.isRunning()) Update.abort();
+  }
   gDlError = why;
   gDlState = DL_ERROR;
-  if (gDlFile) gDlFile.close();
   gDlHttp.end();
   gDlStream = nullptr;
-  SPIFFS.remove(TOY_TMP_FILE);
 }
 
 static void dlFinish()
 {
-  if (gDlFile) gDlFile.close();
   gDlHttp.end();
   gDlStream = nullptr;
   unsigned char digest[32];
@@ -3037,39 +3346,39 @@ static void dlFinish()
   char hex[65];
   for (int i = 0; i < 32; i++) sprintf(hex + i * 2, "%02x", digest[i]);
   hex[64] = 0;
-  File f = SPIFFS.open(TOY_TMP_FILE, "r");
-  if (!f) {
-    gDlState = DL_ERROR;
-    gDlError = "staged file lost";
-    return;
-  }
-  size_t sz = f.size();
-  String rev, why;
-  bool ok = true;
-  if (sz != gDlToy->size) { ok = false; why = "size mismatch"; }
-  else if (gDlToy->sha != hex) { ok = false; why = "SHA-256 mismatch"; }
-  else if (!fileImageOk(f, sz)) { ok = false; why = "not a standalone app image"; }
-  else {
-    f.seek(0);
-    if (!scanFileFor(f, gDlToy->marker + " rev:", rev) || rev != gDlToy->version) {
-      ok = false;
-      why = "identity marker mismatch";
-    }
-  }
-  f.close();
-  if (!ok) {
-    SPIFFS.remove(TOY_TMP_FILE);
+  String why;
+  if (gDlReceived != gDlToy->size) why = "size mismatch";
+  else if (gDlToy->sha != hex) why = "SHA-256 mismatch";
+  if (why.length()) {  // never commit a slot write that failed checks
+    if (Update.isRunning()) Update.abort();
     gDlState = DL_ERROR;
     gDlError = why;
     return;
   }
-  SPIFFS.remove(PARTNER_FILE);
-  SPIFFS.rename(TOY_TMP_FILE, PARTNER_FILE);
+  if (!Update.end(true)) {
+    restoreBootToRunning();
+    gDlState = DL_ERROR;
+    gDlError = "slot commit failed";
+    return;
+  }
+  restoreBootToRunning();  // Update.end() armed the new slot; Switch decides
+  const esp_partition_t *other = otherAppPartition();
+  String rev;
+  if (!partitionImageOk(other, gDlToy->size)) why = "image structure check failed";
+  else if (!scanPartitionFor(other, gDlToy->marker + " rev:", rev) ||
+           rev != gDlToy->version)
+    why = "identity marker mismatch";
+  if (why.length()) {
+    gDlState = DL_ERROR;
+    gDlError = why;
+    return;
+  }
   partnerScan(true);
   gToyScanMs = 0;
   toysScan(true);
   gDlState = DL_DONE;
 }
+
 
 static void dlService()
 {
@@ -3095,14 +3404,26 @@ static void dlService()
       return;
     }
     int len = gDlHttp.getSize();
-    gDlTotal = len > 0 ? (uint32_t)len : gDlToy->size;
-    gDlStream = gDlHttp.getStreamPtr();
-    SPIFFS.remove(PARTNER_FILE);  // store holds ONE image: staging replaces it
-    gDlFile = SPIFFS.open(TOY_TMP_FILE, "w");
-    if (!gDlFile) {
+    if (len > 0 && (uint32_t)len != gDlToy->size) {
       gDlHttp.end();
       gDlState = DL_ERROR;
-      gDlError = "cannot open the store file";
+      gDlError = "size mismatch";
+      return;
+    }
+    gDlTotal = gDlToy->size;
+    gDlStream = gDlHttp.getStreamPtr();
+    const esp_partition_t *other = otherAppPartition();
+    const esp_partition_t *upd = esp_ota_get_next_update_partition(nullptr);
+    if (!other || !upd || upd != other || gDlToy->size > other->size) {
+      gDlHttp.end();
+      gDlState = DL_ERROR;
+      gDlError = "no idle slot for the install";
+      return;
+    }
+    if (!Update.begin(gDlToy->size, U_FLASH)) {
+      gDlHttp.end();
+      gDlState = DL_ERROR;
+      gDlError = "cannot start the slot write";
       return;
     }
     mbedtls_sha256_init(&gDlSha);
@@ -3119,11 +3440,9 @@ static void dlService()
       int want = avail > (int)sizeof(buf) ? (int)sizeof(buf) : avail;
       int n = gDlStream->read(buf, want);
       if (n > 0) {
-        size_t off = 0;
-        while (off < (size_t)n) {
-          size_t w = gDlFile.write(buf + off, (size_t)n - off);
-          if (w == 0) { dlFail("store write failed"); return; }
-          off += w;
+        if (Update.write(buf, (size_t)n) != (size_t)n) {
+          dlFail("slot write failed");
+          return;
         }
         mbedtls_sha256_update(&gDlSha, buf, n);
         gDlReceived += n;
@@ -3770,6 +4089,7 @@ static bool wifiPromptChar(char ch)
   wifiSsid = wifiNewSsid;
   wifiPass = wifiLineBuf;
   wifiLineBuf = "";
+  escrowWrite(wifiSsid, wifiPass);
   Serial.print(F("Saved. Connecting to "));
   Serial.println(wifiSsid);
   WiFi.disconnect();
@@ -3996,6 +4316,7 @@ void setup()
   wifiSsid = prefs.getString("wssid", "");
   wifiPass = prefs.getString("wpass", "");
   prefs.end();
+  adoptWifiCreds();
   if (wifiSsid.length() > 0) {
     Serial.print(F("WiFi: connecting to "));
     Serial.println(wifiSsid);
