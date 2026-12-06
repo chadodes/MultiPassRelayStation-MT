@@ -67,6 +67,7 @@
 #include <WebServer.h>
 #include <PubSubClient.h>
 #include <Update.h>
+#include <SPIFFS.h>
 #include "esp_ota_ops.h"
 #include <Preferences.h>
 #include <ESPmDNS.h>
@@ -101,7 +102,7 @@
 // (A=0.1, B=0.2, C=0.3, D=0.4, E=0.5; 1.0.0 = full bridge), patch
 // bumps per build handed to Chad. Release bins are named
 // multipass-stage-<x>-v<rev>.bin.
-#define FW_REV "0.9.1"
+#define FW_REV "0.10.0"
 
 // ---- Meshtastic protocol constants (SPEC.md §2) -------------------------
 // Default public-channel PSK (Meshtastic Channels.h `defaultpsk`).
@@ -951,6 +952,9 @@ static bool otherSlotValid();
 static void handleUpdateDone();
 static void handleUpdateUpload();
 static void handleRevert();
+static void handleStoreUpload();
+static void handleStoreDone();
+static void handleSwitch();
 
 
 // Decode a meshtastic.Telemetry payload into a one-line summary for
@@ -1671,6 +1675,13 @@ static void sideJson(String &j, const char *key, const SideConfig &cfg,
   j += "}";
 }
 
+
+// partner-firmware switch state (protocol switch block below)
+static bool pSlotPartner = false, pStored = false;
+static String pSlotRev, pStoredRev;
+static uint32_t pStoredSize = 0;
+static void partnerScan(bool force);
+
 static void handleJson()
 {
   String j = "{";
@@ -1694,6 +1705,16 @@ static void handleJson()
   }
   j += "\",\"otherValid\":";
   j += otherSlotValid() ? "true" : "false";
+  j += "}";
+  partnerScan(false);
+  j += ",\"partner\":{\"slotPartner\":";
+  j += pSlotPartner ? "true" : "false";
+  j += ",\"slotRev\":\"" + pSlotRev + ",\"slotValid\":";
+  j += otherSlotValid() ? "true" : "false";
+  j += ",\"stored\":";
+  j += pStored ? "true" : "false";
+  j += ",\"storedRev\":\"" + pStoredRev + ",\"storedSize\":";
+  j += (int)pStoredSize;
   j += "}";
   j += ",\"seenTable\":";
   j += seenStored;
@@ -1835,7 +1856,13 @@ header.top{display:flex;flex-wrap:wrap;align-items:flex-end;gap:14px 26px;margin
 h1{font-size:1.65rem;margin:0;line-height:1.1;font-weight:800}
 h1 .thin{color:var(--lime)}
 .tag{color:var(--cyan);font-size:.72rem;letter-spacing:.32em;text-transform:uppercase;margin-top:5px;font-weight:600}
-.pills{display:flex;flex-wrap:wrap;gap:8px;margin-left:auto}
+.pills{display:flex;flex-wrap:wrap;gap:8px;margin-left:auto;flex-basis:100%;justify-content:flex-end}
+.protos{display:flex;gap:10px;margin-left:auto;align-self:center}
+.proto{font-size:.8rem;font-weight:800;letter-spacing:.18em;padding:8px 16px;border-radius:999px;border:1px solid var(--line);white-space:nowrap}
+.proto.on{color:var(--lime);border-color:var(--lime);text-shadow:0 0 9px rgba(169,217,43,.95),0 0 26px rgba(169,217,43,.55);box-shadow:0 0 16px rgba(169,217,43,.35),inset 0 0 10px rgba(169,217,43,.14)}
+.proto.off{color:var(--mut);opacity:.42}
+.proto svg{width:14px;height:14px;vertical-align:-2px;margin-right:7px}
+.proto.on svg{filter:drop-shadow(0 0 4px rgba(169,217,43,.9))}
 .pill{background:rgba(13,32,80,.65);border:1px solid var(--line);border-radius:99px;padding:7px 13px;font-size:.8rem;color:var(--mut);white-space:nowrap}
 .pill b{color:var(--txt);font-weight:700}
 .pill.on{border-color:rgba(169,217,43,.55);color:var(--lime);font-weight:700}
@@ -1910,6 +1937,7 @@ footer a{color:var(--cyan)}
 <div class="mark">M</div>
 <div><h1>Multipass <span class="thin">Relay Station</span></h1>
 <div class="tag">Meshtastic Preset Bridge &middot; LilyGO T-LoRa Dual</div></div>
+<div class="protos"><span class="proto on" title="Running protocol"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="4,18 8,6 12,14 16,6 20,18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="4" cy="18" r="1.9" fill="currentColor"/><circle cx="8" cy="6" r="1.9" fill="currentColor"/><circle cx="12" cy="14" r="1.9" fill="currentColor"/><circle cx="16" cy="6" r="1.9" fill="currentColor"/><circle cx="20" cy="18" r="1.9" fill="currentColor"/></svg>MESHTASTIC</span><span class="proto off" title="Not running"><svg viewBox="0 0 24 24" aria-hidden="true"><g stroke="currentColor" stroke-width="1.6"><line x1="12" y1="12" x2="12" y2="4"/><line x1="12" y1="12" x2="19" y2="8"/><line x1="12" y1="12" x2="19" y2="16"/><line x1="12" y1="12" x2="12" y2="20"/><line x1="12" y1="12" x2="5" y2="16"/><line x1="12" y1="12" x2="5" y2="8"/></g><circle cx="12" cy="4" r="1.9" fill="currentColor"/><circle cx="19" cy="8" r="1.9" fill="currentColor"/><circle cx="19" cy="16" r="1.9" fill="currentColor"/><circle cx="12" cy="20" r="1.9" fill="currentColor"/><circle cx="5" cy="16" r="1.9" fill="currentColor"/><circle cx="5" cy="8" r="1.9" fill="currentColor"/><circle cx="12" cy="12" r="2.4" fill="currentColor"/></svg>MESHCORE</span></div>
 <div class="pills">
 <span class="pill on" id="fwdPill">Forwarding</span>
 <span class="pill" id="wifiPill">WiFi &mdash;</span>
@@ -2047,6 +2075,17 @@ footer a{color:var(--cyan)}
 <button id="revbtn" class="btn ghost">Revert to the other slot</button>
 <span id="revmsg" class="ex"></span>
 </div>
+<div style="margin-top:14px;border-top:1px solid #24457F;padding-top:12px">
+<p class="ex" style="margin-bottom:10px">Protocol switch: <b id="swinfo">&mdash;</b></p>
+<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+<input id="swfile" type="file" accept=".bin" class="pinbox" style="letter-spacing:0;min-width:320px;flex:1 1 auto;max-width:560px">
+<button id="swstore" class="btn">Store partner image</button>
+<button id="swbtn" class="btn lime">Switch</button>
+<span id="swmsg" class="ex"></span>
+</div>
+<div class="bar" style="margin-top:12px;display:none" id="swbarwrap"><i id="swbar"></i></div>
+<p class="ex" style="margin-top:10px">The partner firmware lives on this board &mdash; in the other app slot or in the on-board store &mdash; so switching needs no internet, no NAS and no files at hand. Storing is a one-time seeding per side, and the store restores one-tap switching after an update overwrites the partner's slot.</p>
+</div>
 </div>
 </section>
 </div>
@@ -2147,7 +2186,7 @@ function applySettings(j){
   const ls=$('lockstate');
   ls.textContent=s.locked?'LOCKED':'UNLOCKED';
   ls.style.color=s.locked?'':'var(--lime)';
-  if(j.ota){ $('upinfo').textContent='rev '+(j.rev||'?')+' \u00B7 slot '+(j.ota.slot||'?'); $('revrow').style.display=j.ota.otherValid?'':'none'; }
+  if(j.ota){ $('upinfo').textContent='rev '+(j.rev||'?')+' \u00B7 slot '+(j.ota.slot||'?'); $('revrow').style.display=j.ota.otherValid?'':'none'; } renderPartner(j);
   $('msgAs').textContent='BROADCAST \u00B7 AS '+(s.longName?s.longName.toUpperCase():'!DC47B6D9');
   const sig=[s.radio1.presetId,s.radio2.presetId,s.radio1.txPower,s.radio2.txPower,s.radio1.rxBoost,s.radio2.rxBoost,s.longName,s.shortName].join('|');
   if(!s.locked && sig!==setSig && presets.length){ setSig=sig;
@@ -2243,6 +2282,34 @@ fetchNoise();
 setInterval(fetchNoise,30000);
 window.addEventListener('resize',()=>{ drawNf(1); drawNf(2); });
 // Firmware update (rev 0.9.0)
+
+var PARTNER_NAME="MeshCore";
+function renderPartner(j){
+  var p=j.partner||{}; var txt;
+  if(p.slotPartner) txt=PARTNER_NAME+" rev "+p.slotRev+" is in the other slot \u2014 switching is just a boot flip.";
+  else if(p.stored) txt=PARTNER_NAME+" rev "+(p.storedRev||"?")+" is stored on this board ("+Math.round(p.storedSize/1024)+" KB) \u2014 switching will flash it into the other slot.";
+  else if(p.slotValid) txt="The other slot holds a valid firmware (an older build with no marker) \u2014 switching will boot it.";
+  else txt="No partner firmware found yet \u2014 store the "+PARTNER_NAME+" station's -app.bin here once.";
+  var si=$("swinfo"); if(si) si.textContent=txt;
+  var sb=$("swbtn"); if(sb){ sb.textContent="Switch to "+PARTNER_NAME; sb.disabled=!(p.slotPartner||p.slotValid||p.stored); }
+}
+$("swstore").onclick=function(){
+  var f=$("swfile").files[0]; if(!f){ $("swmsg").textContent="Choose the partner -app.bin first."; return; }
+  var fd=new FormData(); fd.append("firmware",f);
+  var xhr=new XMLHttpRequest(); xhr.open("POST","/store-partner");
+  $("swbarwrap").style.display="";
+  xhr.upload.onprogress=function(e){ if(e.lengthComputable) $("swbar").style.width=Math.round(e.loaded*100/e.total)+"%"; };
+  xhr.onload=function(){ try{ var j=JSON.parse(xhr.responseText); $("swmsg").textContent=j.ok?"Partner image stored on board.":(j.error||"store failed"); }catch(e){ $("swmsg").textContent="Store failed ("+xhr.status+")."; } stats(); };
+  xhr.onerror=function(){ $("swmsg").textContent="Upload error."; };
+  xhr.send(fd);
+};
+$("swbtn").onclick=function(){
+  if(!confirm("Switch this station to "+PARTNER_NAME+"? It reboots into the other firmware; this one stays in its slot as the way back.")) return;
+  fetch("/switch",{method:"POST"}).then(function(r){return r.json()}).then(function(j){
+    $("swmsg").textContent=j.ok?("Switching \u2014 rebooting into "+PARTNER_NAME+"\u2026"):(j.error||"switch failed");
+  }).catch(function(){ $("swmsg").textContent="Switching \u2014 rebooting\u2026"; });
+};
+
 $('upbtn').onclick=function(){
   const f=$('upfile').files[0];
   if(!f){ $('upmsg').textContent='Choose the app-only .bin first.'; return; }
@@ -2324,6 +2391,8 @@ static void wifiService()
         webServer.on("/update", HTTP_POST, handleUpdateDone,
                      handleUpdateUpload);
         webServer.on("/revert", HTTP_POST, handleRevert);
+        webServer.on("/store-partner", HTTP_POST, handleStoreDone, handleStoreUpload);
+        webServer.on("/switch", HTTP_POST, handleSwitch);
         webServer.on("/unlock", HTTP_POST, handleUnlock);
         webServer.on("/lock", HTTP_POST, handleLock);
         webServer.on("/settings", HTTP_POST, handleSettings);
@@ -2406,6 +2475,238 @@ static bool otherSlotValid()
 }
 
 static bool otaError = false;
+
+
+// ===================== protocol switch (partner firmware) =============
+// The two Multipass firmwares share this board and partition table.
+// Each image carries a marker string ("multipass-proto:<name>
+// rev:<rev>"). The idle app slot and the on-board SPIFFS store are
+// scanned for the PARTNER's marker, so the dashboard can offer a
+// one-tap protocol switch - fully offline: the partner either already
+// sits in the other slot (a boot flip) or in the SPIFFS store at
+// /partner.bin (flash + boot). A normal update that overwrites the
+// partner's slot is healed from the store.
+static const char kProtoMarker[] = "multipass-proto:meshtastic rev:" FW_REV;
+static const char kPartnerPrefix[] = "multipass-proto:meshcore rev:";
+#define PARTNER_FILE "/partner.bin"
+#define PARTNER_TMP "/partner.tmp"
+
+static bool scanPartitionMarker(const esp_partition_t *part, String &revOut)
+{
+  const size_t mlen = strlen(kPartnerPrefix);
+  const size_t CH = 4096, KEEP = 64;
+  static uint8_t buf[4096 + 64];
+  size_t overlap = 0;
+  for (uint32_t off = 0; off < part->size; off += CH) {
+    size_t want = part->size - off;
+    if (want > CH) want = CH;
+    if (esp_partition_read(part, off, buf + overlap, want) != ESP_OK)
+      return false;
+    size_t total = overlap + want;
+    size_t limit = (off + want >= part->size) ? total : (total > KEEP ? total - KEEP : 0);
+    for (size_t i = 0; i + mlen <= limit; i++) {
+      if (memcmp(buf + i, kPartnerPrefix, mlen) == 0) {
+        char v[20];
+        size_t n = 0;
+        for (size_t k = i + mlen; k < total && n < 19; k++) {
+          char c = (char)buf[k];
+          if ((c >= '0' && c <= '9') || c == '.') v[n++] = c; else break;
+        }
+        v[n] = 0;
+        revOut = v;
+        return true;
+      }
+    }
+    overlap = total > KEEP ? KEEP : total;
+    memmove(buf, buf + total - overlap, overlap);
+  }
+  return false;
+}
+
+static bool scanFileMarker(File &f, String &revOut)
+{
+  const size_t mlen = strlen(kPartnerPrefix);
+  const size_t CH = 4096, KEEP = 64;
+  static uint8_t buf[4096 + 64];
+  size_t overlap = 0;
+  uint32_t fsize = f.size();
+  f.seek(0);
+  while (f.position() < fsize) {
+    size_t want = fsize - f.position();
+    if (want > CH) want = CH;
+    size_t got = f.read(buf + overlap, want);
+    if (got == 0) return false;
+    size_t total = overlap + got;
+    size_t limit = (f.position() >= fsize) ? total : (total > KEEP ? total - KEEP : 0);
+    for (size_t i = 0; i + mlen <= limit; i++) {
+      if (memcmp(buf + i, kPartnerPrefix, mlen) == 0) {
+        char v[20];
+        size_t n = 0;
+        for (size_t k = i + mlen; k < total && n < 19; k++) {
+          char c = (char)buf[k];
+          if ((c >= '0' && c <= '9') || c == '.') v[n++] = c; else break;
+        }
+        v[n] = 0;
+        revOut = v;
+        return true;
+      }
+    }
+    overlap = total > KEEP ? KEEP : total;
+    memmove(buf, buf + total - overlap, overlap);
+  }
+  return false;
+}
+
+// A standalone app image is self-delimiting: walk the segment table
+// and confirm the computed length matches the file size. A factory
+// image fails (its first image is the ~40 KB bootloader), which keeps
+// factory bins out of the partner store.
+static bool fileImageOk(File &f, uint32_t fileSize)
+{
+  if (fileSize < 64 || fileSize > 1300000) return false;
+  f.seek(0);
+  uint8_t hdr[24];
+  if (f.read(hdr, 24) != 24 || hdr[0] != 0xE9) return false;
+  int segs = hdr[1];
+  if (segs < 1 || segs > 32) return false;
+  uint32_t len = 24;
+  for (int i = 0; i < segs; i++) {
+    uint8_t sh[8];
+    if (f.read(sh, 8) != 8) return false;
+    uint32_t slen = sh[4] | (sh[5] << 8) | (sh[6] << 16) | ((uint32_t)sh[7] << 24);
+    len += 8 + slen;
+    if (len > fileSize) return false;
+    if (!f.seek(f.position() + slen)) return false;
+  }
+  len += 1;
+  len = (len + 15) & ~15u;
+  if (hdr[23]) len += 32;
+  return fileSize >= len && fileSize - len <= 64;
+}
+
+static uint32_t pScanMs = 0;
+static void partnerScan(bool force)
+{
+  if (!force && pScanMs && millis() - pScanMs < 30000) return;
+  pScanMs = millis();
+  pSlotPartner = false;
+  pStored = false;
+  pStoredSize = 0;
+  pSlotRev = "";
+  pStoredRev = "";
+  const esp_partition_t *other = otherAppPartition();
+  if (other && otherSlotValid())
+    pSlotPartner = scanPartitionMarker(other, pSlotRev);
+  if (SPIFFS.exists(PARTNER_FILE)) {
+    File f = SPIFFS.open(PARTNER_FILE, "r");
+    if (f) {
+      pStoredSize = f.size();
+      pStored = scanFileMarker(f, pStoredRev);
+      f.close();
+    }
+  }
+}
+
+static File storeFile;
+static bool storeError = false;
+static void handleStoreUpload()
+{
+  HTTPUpload &up = webServer.upload();
+  if (up.status == UPLOAD_FILE_START) {
+    storeError = !settingsAuthed();
+    if (!storeError) {
+      storeFile = SPIFFS.open(PARTNER_TMP, "w");
+      if (!storeFile) storeError = true;
+    }
+  } else if (up.status == UPLOAD_FILE_WRITE) {
+    if (!storeError && storeFile) {
+      if (storeFile.write(up.buf, up.currentSize) != up.currentSize)
+        storeError = true;
+    }
+  } else if (up.status == UPLOAD_FILE_END) {
+    if (storeFile) storeFile.close();
+  }
+}
+
+static void handleStoreDone()
+{
+  if (!settingsAuthed()) {
+    webServer.send(403, "application/json", "{\"error\":\"locked\"}");
+    return;
+  }
+  bool ok = false;
+  if (!storeError && SPIFFS.exists(PARTNER_TMP)) {
+    File f = SPIFFS.open(PARTNER_TMP, "r");
+    if (f) {
+      String rev;
+      ok = fileImageOk(f, f.size()) && scanFileMarker(f, rev);
+      f.close();
+    }
+  }
+  if (!ok) {
+    SPIFFS.remove(PARTNER_TMP);
+    webServer.send(400, "application/json",
+                   "{\"error\":\"not the partner app image - use its -app.bin file\"}");
+    return;
+  }
+  SPIFFS.remove(PARTNER_FILE);
+  SPIFFS.rename(PARTNER_TMP, PARTNER_FILE);
+  pScanMs = 0;
+  webServer.send(200, "application/json", "{\"ok\":true}");
+}
+
+static void handleSwitch()
+{
+  if (!settingsAuthed()) {
+    webServer.send(403, "application/json", "{\"error\":\"locked\"}");
+    return;
+  }
+  partnerScan(true);
+  const esp_partition_t *other = otherAppPartition();
+  if (other && pSlotPartner) {
+    if (esp_ota_set_boot_partition(other) == ESP_OK) {
+      webServer.send(200, "application/json", "{\"ok\":true}");
+      rebootDueMs = millis() + 1200;
+    } else {
+      webServer.send(500, "application/json", "{\"error\":\"boot flip failed\"}");
+    }
+    return;
+  }
+  if (pStored) {
+    File f = SPIFFS.open(PARTNER_FILE, "r");
+    if (f) {
+      size_t sz = f.size();
+      bool ok = Update.begin(sz, U_FLASH);
+      static uint8_t buf[1024];
+      while (ok && f.available()) {
+        size_t n = f.read(buf, sizeof(buf));
+        if (Update.write(buf, n) != n) ok = false;
+      }
+      f.close();
+      if (ok && Update.end(true)) {
+        webServer.send(200, "application/json", "{\"ok\":true}");
+        rebootDueMs = millis() + 1500;
+        return;
+      }
+      Update.abort();
+    }
+    webServer.send(500, "application/json",
+                   "{\"error\":\"flash from store failed - current firmware untouched\"}");
+    return;
+  }
+  if (other && otherSlotValid()) {
+    if (esp_ota_set_boot_partition(other) == ESP_OK) {
+      webServer.send(200, "application/json", "{\"ok\":true}");
+      rebootDueMs = millis() + 1200;
+    } else {
+      webServer.send(500, "application/json", "{\"error\":\"boot flip failed\"}");
+    }
+    return;
+  }
+  webServer.send(400, "application/json",
+                 "{\"error\":\"no partner firmware in the other slot or the on-board store\"}");
+}
+
 
 static void handleUpdateUpload()
 {
@@ -3055,6 +3356,11 @@ static void handleRx(LR1121 &radio, const SideConfig &cfg, Counters &cnt,
 void setup()
 {
   Serial.begin(115200);
+  Serial.println(kProtoMarker);
+  if (SPIFFS.begin(true))
+    Serial.println(F("SPIFFS mounted - partner firmware store ready"));
+  else
+    Serial.println(F("SPIFFS mount FAILED - partner store unavailable"));
   delay(500);
   Serial.println();
   Serial.println(F("=== MultipassRelayStation — Stage E: bridge + WiFi dashboard — rev " FW_REV " ==="));
