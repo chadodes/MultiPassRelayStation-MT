@@ -102,7 +102,7 @@
 // (A=0.1, B=0.2, C=0.3, D=0.4, E=0.5; 1.0.0 = full bridge), patch
 // bumps per build handed to Chad. Release bins are named
 // multipass-stage-<x>-v<rev>.bin.
-#define FW_REV "0.11.1"
+#define FW_REV "0.11.3"
 
 // ---- Meshtastic protocol constants (SPEC.md §2) -------------------------
 // Default public-channel PSK (Meshtastic Channels.h `defaultpsk`).
@@ -2573,8 +2573,7 @@ static bool scanPartitionMarker(const esp_partition_t *part, String &revOut)
           if ((c >= '0' && c <= '9') || c == '.') v[n++] = c; else break;
         }
         v[n] = 0;
-        revOut = v;
-        return true;
+        if (n > 0 && strchr(v, '.')) { revOut = v; return true; }
       }
     }
     overlap = total > KEEP ? KEEP : total;
@@ -2607,8 +2606,7 @@ static bool scanFileMarker(File &f, String &revOut)
           if ((c >= '0' && c <= '9') || c == '.') v[n++] = c; else break;
         }
         v[n] = 0;
-        revOut = v;
-        return true;
+        if (n > 0 && strchr(v, '.')) { revOut = v; return true; }
       }
     }
     overlap = total > KEEP ? KEEP : total;
@@ -2835,8 +2833,7 @@ static bool scanPartitionFor(const esp_partition_t *part, const String &prefix,
           if ((c >= '0' && c <= '9') || c == '.') v[n++] = c; else break;
         }
         v[n] = 0;
-        revOut = v;
-        return true;
+        if (n > 0 && strchr(v, '.')) { revOut = v; return true; }
       }
     }
     overlap = total > KEEP ? KEEP : total;
@@ -2848,33 +2845,34 @@ static bool scanPartitionFor(const esp_partition_t *part, const String &prefix,
 static bool scanFileFor(File &f, const String &prefix, String &revOut)
 {
   const size_t mlen = prefix.length();
-  static uint8_t buf[4096];
-  size_t pos = 0;
-  String tail;
-  while (true) {
-    int n = f.read(buf, sizeof(buf));
-    if (n <= 0) return false;
-    String chunk = tail;
-    for (int i = 0; i < n; i++) chunk += (char)buf[i];
-    int at = chunk.indexOf(prefix);
-    if (at >= 0) {
-      String rest = chunk.substring(at + mlen);
-      String v;
-      for (size_t k = 0; k < rest.length(); k++) {
-        char c = rest[k];
-        if ((c >= '0' && c <= '9') || c == '.') v += c; else break;
+  const size_t CH = 4096, KEEP = 64;
+  static uint8_t buf[4096 + 64];
+  size_t overlap = 0;
+  uint32_t fsize = f.size();
+  f.seek(0);
+  while (f.position() < fsize) {
+    size_t want = fsize - f.position();
+    if (want > CH) want = CH;
+    size_t got = f.read(buf + overlap, want);
+    if (got == 0) return false;
+    size_t total = overlap + got;
+    size_t limit = (f.position() >= fsize) ? total : (total > KEEP ? total - KEEP : 0);
+    for (size_t i = 0; i + mlen <= limit; i++) {
+      if (memcmp(buf + i, prefix.c_str(), mlen) == 0) {
+        char v[20];
+        size_t n = 0;
+        for (size_t k = i + mlen; k < total && n < 19; k++) {
+          char c = (char)buf[k];
+          if ((c >= '0' && c <= '9') || c == '.') v[n++] = c; else break;
+        }
+        v[n] = 0;
+        if (n > 0 && strchr(v, '.')) { revOut = v; return true; }
       }
-      if (v.length() > 0) {
-        revOut = v;
-        return true;
-      }
-      // marker straddles the read boundary: the tail carry finds it
-      // again in the next chunk with its version attached
     }
-    tail = chunk.length() > 80 ? chunk.substring(chunk.length() - 80) : chunk;
-    pos += n;
-    (void)pos;
+    overlap = total > KEEP ? KEEP : total;
+    memmove(buf, buf + total - overlap, overlap);
   }
+  return false;
 }
 
 static int verCmp(const String &a, const String &b)
@@ -3099,6 +3097,7 @@ static void dlService()
     int len = gDlHttp.getSize();
     gDlTotal = len > 0 ? (uint32_t)len : gDlToy->size;
     gDlStream = gDlHttp.getStreamPtr();
+    SPIFFS.remove(PARTNER_FILE);  // store holds ONE image: staging replaces it
     gDlFile = SPIFFS.open(TOY_TMP_FILE, "w");
     if (!gDlFile) {
       gDlHttp.end();
@@ -3120,7 +3119,12 @@ static void dlService()
       int want = avail > (int)sizeof(buf) ? (int)sizeof(buf) : avail;
       int n = gDlStream->read(buf, want);
       if (n > 0) {
-        gDlFile.write(buf, n);
+        size_t off = 0;
+        while (off < (size_t)n) {
+          size_t w = gDlFile.write(buf + off, (size_t)n - off);
+          if (w == 0) { dlFail("store write failed"); return; }
+          off += w;
+        }
         mbedtls_sha256_update(&gDlSha, buf, n);
         gDlReceived += n;
         gDlLastMs = millis();
