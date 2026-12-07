@@ -61,6 +61,8 @@ channels, and the replies come back across the bridge.*
 
 ## Hardware notes
 
+**Get the board:** [T-LoRa Dual at LilyGO](https://www.lilygo.cc/3cbm9h) — *affiliate link: buying through it supports this project at no extra cost to you.*
+
 - **Board:** LilyGO T-LoRa Dual — ESP32-PICO-D4 with **two Semtech
   LR1121** radios on one SPI bus, an AT2401 FEM per radio, and a
   WS2812 status LED (blink count = radio, green = RX, red = TX).
@@ -134,3 +136,4 @@ project folder, next to the source.
 ---
 
 Designed by Chad Ringström, 2026 · Niverville, Manitoba
+
