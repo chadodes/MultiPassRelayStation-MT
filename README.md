@@ -63,6 +63,8 @@ channels, and the replies come back across the bridge.*
 
 **Get the board:** [T-LoRa Dual at LilyGO](https://www.lilygo.cc/3cbm9h) — *affiliate link: buying through it supports this project at no extra cost to you.*
 
+**Board docs:** [LilyGO T-LoRa Dual wiki](https://wiki.lilygo.cc/products/t-lora-series/t-lora-dual/) — official pinout, specs, and schematic.
+
 - **Board:** LilyGO T-LoRa Dual — ESP32-PICO-D4 with **two Semtech
   LR1121** radios on one SPI bus, an AT2401 FEM per radio, and a
   WS2812 status LED (blink count = radio, green = RX, red = TX).
