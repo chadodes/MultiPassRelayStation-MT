@@ -102,7 +102,7 @@
 // (A=0.1, B=0.2, C=0.3, D=0.4, E=0.5; 1.0.0 = full bridge), patch
 // bumps per build handed to Chad. Release bins are named
 // multipass-stage-<x>-v<rev>.bin.
-#define FW_REV "0.12.5"
+#define FW_REV "0.12.6"
 
 // ---- Meshtastic protocol constants (SPEC.md §2) -------------------------
 // Default public-channel PSK (Meshtastic Channels.h `defaultpsk`).
@@ -4190,17 +4190,6 @@ static PubSubClient meshMqtt(meshMqttNet);
 static uint32_t meshMqttNextTryMs = 0;
 static uint32_t meshMqttLastPubMs = 0;
 
-static void putVarint64(uint8_t *&w, uint64_t v)
-{
-  do {
-    uint8_t b = (uint8_t)(v & 0x7F);
-    v >>= 7;
-    if (v)
-      b |= 0x80;
-    *w++ = b;
-  } while (v);
-}
-
 static void putLenField(uint8_t *&w, uint8_t tag, const void *p,
                         size_t len)
 {
@@ -4324,10 +4313,11 @@ static void meshMqttPublishAll()
   // modem_preset (7) = LONG_FAST (0): proto3 default, omitted
   *w++ = 0x40;  // has_default_channel (8) = true
   putVarint(w, 1);
-  *w++ = 0x48;  // latitude_i (9), signed varint
-  putVarint64(w, (uint64_t)(int64_t)latI);
-  *w++ = 0x50;  // longitude_i (10), signed varint
-  putVarint64(w, (uint64_t)(int64_t)lonI);
+  // latitude_i/longitude_i are sfixed32 (mqtt.proto), tags
+  // 0x4D/0x55 + 4-byte LE, as in real gateway map reports —
+  // not signed varints (strict ingestors dropped those).
+  putFixed32(w, 0x4D, (uint32_t)latI);  // latitude_i (9)
+  putFixed32(w, 0x55, (uint32_t)lonI);  // longitude_i (10)
   *w++ = 0x60;  // position_precision (12)
   putVarint(w, prec);
   *w++ = 0x70;  // has_opted_report_location (14) = true
