@@ -102,7 +102,7 @@
 // (A=0.1, B=0.2, C=0.3, D=0.4, E=0.5; 1.0.0 = full bridge), patch
 // bumps per build handed to Chad. Release bins are named
 // multipass-stage-<x>-v<rev>.bin.
-#define FW_REV "0.12.2"
+#define FW_REV "0.12.3"
 
 // ---- Meshtastic protocol constants (SPEC.md §2) -------------------------
 // Default public-channel PSK (Meshtastic Channels.h `defaultpsk`).
@@ -1280,6 +1280,18 @@ static void adoptWifiCreds()
 static String mqttHost, mqttUser, mqttPass;
 static uint16_t mqttPort = 1883;
 static bool mqttUp = false;
+// Dual MQTT (rev 0.12.3): Home Assistant broker (above, existing
+// NVS keys) and a Meshtastic broker for the public map. Each has
+// its own checkbox; both may run at once on separate connections.
+static bool haMqttOn = false;
+static bool meshMqttOn = false;
+static String meshMqttHost = "mqtt.meshtastic.org";
+static uint16_t meshMqttPort = 1883;
+static String meshMqttUser = "meshdev";
+static String meshMqttPass = "large4cats";
+static String meshMqttRoot = "msh/US";
+static int32_t meshLatI = 0, meshLonI = 0;  // degrees x1e7, manual (no GPS); int32 keeps double formatting out of the image
+static bool meshMqttUp = false;
 static bool webRunning = false;
 static bool webRoutesSet = false;
 static uint32_t lastWifiTryMs = 0;
@@ -1323,6 +1335,17 @@ static void loadSettings()
   mqttPort = prefs.getUShort("mqport", 1883);
   mqttUser = prefs.getString("mquser", "");
   mqttPass = prefs.getString("mqpass", "");
+  // HA checkbox defaults ON when a broker was already configured,
+  // so existing installs keep publishing exactly as before.
+  haMqttOn = prefs.getBool("mqha", mqttHost.length() > 0);
+  meshMqttOn = prefs.getBool("mqmon", false);
+  meshMqttHost = prefs.getString("mqmhost", "mqtt.meshtastic.org");
+  meshMqttPort = prefs.getUShort("mqmport", 1883);
+  meshMqttUser = prefs.getString("mqmuser", "meshdev");
+  meshMqttPass = prefs.getString("mqmpass", "large4cats");
+  meshMqttRoot = prefs.getString("mqmroot", "msh/US");
+  meshLatI = prefs.getInt("mqmlat", 0);
+  meshLonI = prefs.getInt("mqmlon", 0);
   prefs.end();
   if (setPreset1 >= NUM_PRESETS)
     setPreset1 = PRESET_LF;
@@ -1396,6 +1419,61 @@ static void putVarint(uint8_t *&w, uint32_t v)
   } while (v);
 }
 
+// Parse a decimal-degrees string into degrees x1e7 without
+// pulling in strtod/double formatting. Empty string = 0 (unset).
+static bool parseCoord(const String &s, int32_t &out)
+{
+  out = 0;
+  if (s.length() == 0)
+    return true;
+  size_t i = 0;
+  bool neg = false;
+  if (s[i] == '-' || s[i] == '+') {
+    neg = s[i] == '-';
+    i++;
+  }
+  uint32_t ip = 0;
+  bool any = false;
+  while (i < s.length() && isDigit(s[i])) {
+    ip = ip * 10 + (s[i] - '0');
+    i++;
+    any = true;
+    if (ip > 1000)
+      return false;
+  }
+  uint32_t frac = 0;
+  int fd = 0;
+  if (i < s.length() && s[i] == '.') {
+    i++;
+    while (i < s.length() && isDigit(s[i]) && fd < 7) {
+      frac = frac * 10 + (s[i] - '0');
+      i++;
+      fd++;
+      any = true;
+    }
+    while (i < s.length() && isDigit(s[i]))
+      i++;  // extra precision digits are dropped
+  }
+  if (!any || i != s.length())
+    return false;
+  while (fd < 7) {
+    frac *= 10;
+    fd++;
+  }
+  uint32_t v = ip * 10000000u + frac;
+  out = neg ? -(int32_t)v : (int32_t)v;
+  return true;
+}
+
+static String fmtCoord(int32_t v)
+{
+  char buf[16];
+  int32_t a = v < 0 ? -v : v;
+  snprintf(buf, sizeof(buf), "%s%d.%07d", v < 0 ? "-" : "",
+           (int)(a / 10000000), (int)(a % 10000000));
+  return String(buf);
+}
+
 // Build a complete Meshtastic broadcast text packet for one side:
 // 16-byte header (to = broadcast, from = the station, hop 3/3,
 // the side's channel hash) + AES-CTR-encrypted Data protobuf
@@ -1451,8 +1529,9 @@ static size_t buildTextPacket(uint8_t hash, const String &text,
                          text.length(), id, out);
 }
 
-// meshtastic.User for the station's nodeinfo: id, long name,
-// short name, hw_model 255 (PRIVATE_HW, same as the variant).
+// meshtastic.User for the station's nodeinfo: id (1), long name
+// (2), short name (3), hw_model (5) = 255 (PRIVATE_HW, same as
+// the variant). Field numbers per meshtastic/mesh.proto.
 static size_t buildUserPayload(uint8_t *out)
 {
   uint8_t *w = out;
@@ -1470,7 +1549,7 @@ static size_t buildUserPayload(uint8_t *out)
   putVarint(w, (uint32_t)stationShortName.length());
   memcpy(w, stationShortName.c_str(), stationShortName.length());
   w += stationShortName.length();
-  *w++ = 0x20;
+  *w++ = 0x28;  // field 5, hw_model (field 4 is macaddr)
   putVarint(w, 255);
   return (size_t)(w - out);
 }
@@ -1587,6 +1666,12 @@ static void handleFwd()
   webServer.send(200, "application/json", j);
 }
 
+static bool badMqttField(const String &s)
+{
+  return s.indexOf('"') >= 0 || s.indexOf('\\') >= 0 ||
+         s.indexOf(' ') >= 0;
+}
+
 static void handleSettings()
 {
   if (!settingsAuthed()) {
@@ -1602,6 +1687,31 @@ static void handleSettings()
   String newpin = webServer.arg("newpin");
   String lname = webServer.arg("lname");
   String sname = webServer.arg("sname");
+  bool mqha = webServer.arg("mqha").toInt() != 0;
+  String mqhost = webServer.arg("mqhost");
+  String mqportS = webServer.arg("mqport");
+  String mquser = webServer.arg("mquser");
+  String mqpass = webServer.arg("mqpass");
+  bool mqmon = webServer.arg("mqmon").toInt() != 0;
+  String mqmhost = webServer.arg("mqmhost");
+  String mqmportS = webServer.arg("mqmport");
+  String mqmuser = webServer.arg("mqmuser");
+  String mqmpass = webServer.arg("mqmpass");
+  String mqmroot = webServer.arg("mqmroot");
+  String mqmlatS = webServer.arg("mqmlat");
+  String mqmlonS = webServer.arg("mqmlon");
+  mqhost.trim(); mqportS.trim(); mquser.trim();
+  mqmhost.trim(); mqmportS.trim(); mqmuser.trim(); mqmroot.trim();
+  mqmlatS.trim(); mqmlonS.trim();
+  while (mqmroot.length() && mqmroot[0] == '/')
+    mqmroot = mqmroot.substring(1);
+  while (mqmroot.length() && mqmroot[mqmroot.length() - 1] == '/')
+    mqmroot = mqmroot.substring(0, mqmroot.length() - 1);
+  int mqport = mqportS.length() ? mqportS.toInt() : 1883;
+  int mqmport = mqmportS.length() ? mqmportS.toInt() : 1883;
+  int32_t mqmlat = 0, mqmlon = 0;
+  bool coordOk = parseCoord(mqmlatS, mqmlat) &&
+                 parseCoord(mqmlonS, mqmlon);
   const char *err = nullptr;
   if (p1 < 0 || p1 >= NUM_PRESETS || p2 < 0 || p2 >= NUM_PRESETS)
     err = "Unknown preset.";
@@ -1617,6 +1727,20 @@ static void handleSettings()
   else if (lname.indexOf('"') >= 0 || lname.indexOf('\\') >= 0 ||
            sname.indexOf('"') >= 0 || sname.indexOf('\\') >= 0)
     err = "Names cannot contain quotes or backslashes.";
+  else if (mqhost.length() > 63 || mquser.length() > 63 ||
+           mqmhost.length() > 63 || mqmuser.length() > 63 ||
+           mqmroot.length() > 31)
+    err = "MQTT field too long.";
+  else if (badMqttField(mqhost) || badMqttField(mquser) ||
+           badMqttField(mqmhost) || badMqttField(mqmuser) ||
+           badMqttField(mqmroot) || mqmroot.indexOf('#') >= 0 ||
+           mqmroot.indexOf('+') >= 0)
+    err = "Bad character in an MQTT field.";
+  else if (mqport < 1 || mqport > 65535 || mqmport < 1 || mqmport > 65535)
+    err = "MQTT port out of range.";
+  else if (!coordOk || mqmlat < -900000000 || mqmlat > 900000000 ||
+           mqmlon < -1800000000 || mqmlon > 1800000000)
+    err = "Lat -90..90, lon -180..180.";
   if (err) {
     webServer.send(200, "application/json",
                    String("{\"ok\":false,\"error\":\"") + err + "\"}");
@@ -1633,6 +1757,21 @@ static void handleSettings()
     prefs.putString("setpin", newpin);
   prefs.putString("lname", lname);
   prefs.putString("sname", sname);
+  prefs.putBool("mqha", mqha);
+  prefs.putString("mqhost", mqhost);
+  prefs.putUShort("mqport", (uint16_t)mqport);
+  prefs.putString("mquser", mquser);
+  if (mqpass.length())  // blank password field = keep stored one
+    prefs.putString("mqpass", mqpass);
+  prefs.putBool("mqmon", mqmon);
+  prefs.putString("mqmhost", mqmhost);
+  prefs.putUShort("mqmport", (uint16_t)mqmport);
+  prefs.putString("mqmuser", mqmuser);
+  if (mqmpass.length())
+    prefs.putString("mqmpass", mqmpass);
+  prefs.putString("mqmroot", mqmroot.length() ? mqmroot : "msh/US");
+  prefs.putInt("mqmlat", mqmlat);
+  prefs.putInt("mqmlon", mqmlon);
   prefs.end();
   webServer.send(200, "application/json", "{\"ok\":true}");
   rebootDueMs = millis() + 900;  // apply-on-reboot (SPEC §7)
@@ -1817,6 +1956,10 @@ static void handleJson()
   j += mqttHost;
   j += "\",\"connected\":";
   j += mqttUp ? "true" : "false";
+  j += ",\"mqttHa\":";
+  j += mqttUp ? "true" : "false";
+  j += ",\"mqttMesh\":";
+  j += meshMqttUp ? "true" : "false";
   j += "}";
   sideJson(j, "radio1", kSideLF, c1, lastPkt1, noiseFloor1, 0);
   sideJson(j, "radio2", kSideLT, c2, lastPkt2, noiseFloor2, 1);
@@ -1859,8 +2002,27 @@ static void handleJson()
     j += channelHash(kPresets[i].name);
     j += "}";
   }
-  j += "]}";
-  j += "}";
+  j += "]";
+  if (settingsAuthed()) {
+    // Broker config for the settings form — unlocked sessions
+    // only, and passwords are never sent back to the page.
+    j += ",\"mqtt\":{\"haOn\":";
+    j += haMqttOn ? "true" : "false";
+    j += ",\"haHost\":\"" + mqttHost + "\",\"haPort\":";
+    j += mqttPort;
+    j += ",\"haUser\":\"" + mqttUser + "\"";
+    j += ",\"meshOn\":";
+    j += meshMqttOn ? "true" : "false";
+    j += ",\"meshHost\":\"" + meshMqttHost + "\",\"meshPort\":";
+    j += meshMqttPort;
+    j += ",\"meshUser\":\"" + meshMqttUser + "\"";
+    j += ",\"meshRoot\":\"" + meshMqttRoot + "\",\"lat\":";
+    j += fmtCoord(meshLatI);
+    j += ",\"lon\":";
+    j += fmtCoord(meshLonI);
+    j += "}";
+  }
+  j += "}}";
   webServer.send(200, "application/json", j);
 }
 
@@ -2135,6 +2297,19 @@ footer a{color:var(--cyan)}
 <label class="chk"><input type="checkbox" id="boost2"> RX boosted gain</label>
 </div>
 </div>
+<div class="setside" style="margin-top:22px"><h3>MQTT</h3></div>
+<div class="setgrid">
+<div class="setside">
+<label class="chk"><input type="checkbox" id="mqha"> Home Assistant MQTT</label>
+<p class="ex">Station stats to your broker for Home Assistant (serial: m).</p>
+<div id="mqhafields"></div>
+</div>
+<div class="setside">
+<label class="chk"><input type="checkbox" id="mqmon"> Meshtastic MQTT (public map)</label>
+<p class="ex">Nodeinfo + map report for public mesh maps. Blank lat/lon skips the map report.</p>
+<div id="mqmfields"></div>
+</div>
+</div>
 <div style="margin-top:18px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
 <label class="flab" style="margin:0">New code (optional)</label>
 <input id="newpin" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="4 digits" class="pinbox" style="letter-spacing:.2em">
@@ -2285,12 +2460,16 @@ function applySettings(j){
   ls.style.color=s.locked?'':'var(--lime)';
   if(j.ota){ $('upinfo').textContent='rev '+(j.rev||'?')+' \u00B7 slot '+(j.ota.slot||'?'); $('revrow').style.display=j.ota.otherValid?'':'none'; } renderPartner(j);
   $('msgAs').textContent='BROADCAST \u00B7 AS '+(s.longName?s.longName.toUpperCase():'!DC47B6D9');
-  const sig=[s.radio1.presetId,s.radio2.presetId,s.radio1.txPower,s.radio2.txPower,s.radio1.rxBoost,s.radio2.rxBoost,s.longName,s.shortName].join('|');
+  const sig=[s.radio1.presetId,s.radio2.presetId,s.radio1.txPower,s.radio2.txPower,s.radio1.rxBoost,s.radio2.rxBoost,s.longName,s.shortName,JSON.stringify(s.mqtt||{})].join('|');
   if(!s.locked && sig!==setSig && presets.length){ setSig=sig;
     $('sel1').value=s.radio1.presetId; $('sel2').value=s.radio2.presetId;
     knobSet(1,s.radio1.txPower); knobSet(2,s.radio2.txPower);
     $('boost1').checked=!!s.radio1.rxBoost;     $('boost2').checked=!!s.radio2.rxBoost;
     $('lname').value=s.longName||''; $('sname').value=s.shortName||'';
+    const mq=s.mqtt||{};
+    $('mqha').checked=!!mq.haOn; $('mqmon').checked=!!mq.meshOn;
+    [['mqhost',mq.haHost],['mqport',mq.haPort||1883],['mquser',mq.haUser],['mqpass',''],['mqmhost',mq.meshHost],['mqmport',mq.meshPort||1883],['mqmuser',mq.meshUser],['mqmpass',''],['mqmroot',mq.meshRoot||'msh/US'],['mqmlat',mq.lat||''],['mqmlon',mq.lon||'']].forEach(function(p){ $(p[0]).value=p[1]||''; });
+    mqGate();
     $('msglab1').textContent='Radio 1 \u2014 '+presets[s.radio1.presetId].name;
     $('msglab2').textContent='Radio 2 \u2014 '+presets[s.radio2.presetId].name;
     $('settitle1').textContent='Radio 1 \u2014 running '+presets[s.radio1.presetId].name;
@@ -2326,11 +2505,18 @@ async function doSend(){ const t=$('msgtxt').value.trim(); if(!t){ $('msgstatus'
 $('msgsend').onclick=doSend;
 $('msgtxt').addEventListener('keydown',function(e){ if(e.key==='Enter') doSend(); });
 $('lockbtn').onclick=async function(){ try{ await post('/lock',{}); setSig=''; stats(); }catch(e){} };
+function mqFields(el,rows){ el.innerHTML=rows.map(function(r){ return '<label class="flab">'+r[1]+'</label><input id="'+r[0]+'" type="'+(r[2]||'text')+'" maxlength="'+(r[3]||63)+'" class="pinbox msgin"'+(r[4]?' placeholder="'+r[4]+'"':'')+'>'; }).join(''); }
+mqFields($('mqhafields'),[['mqhost','Broker host'],['mqport','Port','text',5],['mquser','Username'],['mqpass','Password (blank = keep)','password']]);
+mqFields($('mqmfields'),[['mqmhost','Broker host'],['mqmport','Port','text',5],['mqmuser','Username'],['mqmpass','Password (blank = keep)','password'],['mqmroot','Root topic','text',31],['mqmlat','Latitude','text',12,'49.5955'],['mqmlon','Longitude','text',13,'-97.0271']]);
+function mqGate(){ $('mqhafields').style.opacity=$('mqha').checked?'':'0.45'; $('mqmfields').style.opacity=$('mqmon').checked?'':'0.45'; }
+$('mqha').onchange=mqGate; $('mqmon').onchange=mqGate;
 $('savebtn').onclick=async function(){ const np=$('newpin').value.trim();
   if(np && np.length!==4){ $('savemsg').textContent='New code must be 4 digits (or left blank).'; return; }
   if($('sel1').value===$('sel2').value){ $('savemsg').textContent='Both radios cannot use the same preset.'; return; }
   $('savemsg').textContent='Saving\u2026';
-  try{ const r=await post('/settings',{p1:$('sel1').value,p2:$('sel2').value,t1:knobVal[1],t2:knobVal[2],b1:$('boost1').checked?1:0,b2:$('boost2').checked?1:0,newpin:np,lname:$('lname').value.trim(),sname:$('sname').value.trim()});
+  const pr={p1:$('sel1').value,p2:$('sel2').value,t1:knobVal[1],t2:knobVal[2],b1:$('boost1').checked?1:0,b2:$('boost2').checked?1:0,newpin:np,lname:$('lname').value.trim(),sname:$('sname').value.trim(),mqha:$('mqha').checked?1:0,mqmon:$('mqmon').checked?1:0};
+  ['mqhost','mqport','mquser','mqpass','mqmhost','mqmport','mqmuser','mqmpass','mqmroot','mqmlat','mqmlon'].forEach(function(id){ pr[id]=$(id).value.trim(); });
+  try{ const r=await post('/settings',pr);
     if(r.ok){ $('savemsg').textContent='Saved \u2014 the station is rebooting with the new settings. Give it a few seconds.'; setSig=''; }
     else $('savemsg').textContent=r.error||'Save failed.';
   }catch(e){ $('savemsg').textContent='Request failed.'; } };
@@ -3954,8 +4140,11 @@ static void mqttConnect()
 
 static void mqttService()
 {
-  if (mqttHost.length() == 0 || WiFi.status() != WL_CONNECTED)
+  if (!haMqttOn || mqttHost.length() == 0 ||
+      WiFi.status() != WL_CONNECTED) {
+    mqttUp = false;
     return;
+  }
   if (mqtt.connected()) {
     mqttUp = true;
     mqtt.loop();
@@ -3966,6 +4155,175 @@ static void mqttService()
     if ((int32_t)(millis() - mqttNextTryMs) >= 0) {
       mqttNextTryMs = millis() + 15000;
       mqttConnect();
+    }
+  }
+}
+
+// ---- Meshtastic MQTT (public map, rev 0.12.3) ----------------------
+// Second, independent broker connection. Publishes the station's
+// own nodeinfo and (when lat/lon are set) a map report in
+// Meshtastic's gateway format so public mesh maps can list it:
+//   <root>/2/e/LongFast/!<nodeid>   ServiceEnvelope{packet =
+//     MeshPacket{decoded{portnum 4, User}}, channel_id, gateway_id}
+//   <root>/2/map/                   ServiceEnvelope{packet =
+//     MeshPacket{decoded{portnum 73, MapReport}}, ...}
+// Field numbers per meshtastic/mqtt.proto + mesh.proto (verified
+// against the local Meshtastic tree); wrapping mirrors upstream
+// src/mqtt/MQTT.cpp. Heard third-party packets are NOT uplinked.
+static WiFiClient meshMqttNet;
+static PubSubClient meshMqtt(meshMqttNet);
+static uint32_t meshMqttNextTryMs = 0;
+static uint32_t meshMqttLastPubMs = 0;
+
+static void putVarint64(uint8_t *&w, uint64_t v)
+{
+  do {
+    uint8_t b = (uint8_t)(v & 0x7F);
+    v >>= 7;
+    if (v)
+      b |= 0x80;
+    *w++ = b;
+  } while (v);
+}
+
+static void putLenField(uint8_t *&w, uint8_t tag, const void *p,
+                        size_t len)
+{
+  *w++ = tag;
+  putVarint(w, (uint32_t)len);
+  memcpy(w, p, len);
+  w += len;
+}
+
+// Wrap a decoded MeshPacket (portnum + payload) in a
+// ServiceEnvelope for channel "LongFast" and publish it.
+static void meshMqttPublish(const String &topic, uint32_t portnum,
+                            const uint8_t *payload, size_t payloadLen)
+{
+  uint8_t data[192];
+  uint8_t *w = data;
+  *w++ = 0x08;  // Data.portnum (1)
+  putVarint(w, portnum);
+  putLenField(w, 0x12, payload, payloadLen);  // Data.payload (2)
+  size_t dataLen = (size_t)(w - data);
+
+  uint8_t pkt[224];
+  w = pkt;
+  *w++ = 0x08;  // MeshPacket.from (1)
+  putVarint(w, STATION_NODE_NUM);
+  *w++ = 0x10;  // MeshPacket.to (2) = broadcast
+  putVarint(w, 0xFFFFFFFFu);
+  putLenField(w, 0x22, data, dataLen);  // MeshPacket.decoded (4)
+  uint32_t id = esp_random();
+  if (id == 0)
+    id = 1;
+  *w++ = 0x30;  // MeshPacket.id (6)
+  putVarint(w, id);
+  *w++ = 0x48;  // MeshPacket.hop_limit (9)
+  putVarint(w, 3);
+  *w++ = 0x78;  // MeshPacket.hop_start (15)
+  putVarint(w, 3);
+  size_t pktLen = (size_t)(w - pkt);
+
+  char gw[12];
+  snprintf(gw, sizeof(gw), "!%08x", (unsigned)STATION_NODE_NUM);
+  uint8_t env[256];
+  w = env;
+  putLenField(w, 0x0A, pkt, pktLen);       // envelope.packet (1)
+  putLenField(w, 0x12, "LongFast", 8);     // envelope.channel_id (2)
+  putLenField(w, 0x1A, gw, 9);             // envelope.gateway_id (3)
+  meshMqtt.publish(topic.c_str(), env, (size_t)(w - env), false);
+}
+
+static void meshMqttPublishAll()
+{
+  meshMqttLastPubMs = millis();
+  char gw[12];
+  snprintf(gw, sizeof(gw), "!%08x", (unsigned)STATION_NODE_NUM);
+  uint8_t upl[96];
+  size_t ul = buildUserPayload(upl);
+  meshMqttPublish(meshMqttRoot + "/2/e/LongFast/" + gw, 4, upl, ul);
+  if (meshLatI == 0 && meshLonI == 0)
+    return;  // no position entered: nodeinfo only, no map report
+  // MapReport (mqtt.proto): 1 long_name, 2 short_name, 3 role,
+  // 4 hw_model, 5 firmware_version, 6 region, 7 modem_preset,
+  // 8 has_default_channel, 9 latitude_i, 10 longitude_i,
+  // 12 position_precision, 14 has_opted_report_location.
+  const uint32_t prec = 14;  // upstream default (~1.5 km fuzz)
+  int32_t latI = meshLatI;
+  int32_t lonI = meshLonI;
+  latI = (int32_t)(((uint32_t)latI & (0xFFFFFFFFu << (32 - prec))) +
+                   (1u << (31 - prec)));
+  lonI = (int32_t)(((uint32_t)lonI & (0xFFFFFFFFu << (32 - prec))) +
+                   (1u << (31 - prec)));
+  uint8_t mr[160];
+  uint8_t *w = mr;
+  putLenField(w, 0x0A, stationLongName.c_str(),
+              stationLongName.length() > 24 ? 24
+                                            : stationLongName.length());
+  putLenField(w, 0x12, stationShortName.c_str(),
+              stationShortName.length());
+  *w++ = 0x18;  // role = ROUTER (2)
+  putVarint(w, 2);
+  *w++ = 0x20;  // hw_model = PRIVATE_HW (255)
+  putVarint(w, 255);
+  putLenField(w, 0x2A, FW_REV, strlen(FW_REV));
+  *w++ = 0x30;  // region = US (1)
+  putVarint(w, 1);
+  // modem_preset (7) = LONG_FAST (0): proto3 default, omitted
+  *w++ = 0x40;  // has_default_channel (8) = true
+  putVarint(w, 1);
+  *w++ = 0x48;  // latitude_i (9), signed varint
+  putVarint64(w, (uint64_t)(int64_t)latI);
+  *w++ = 0x50;  // longitude_i (10), signed varint
+  putVarint64(w, (uint64_t)(int64_t)lonI);
+  *w++ = 0x60;  // position_precision (12)
+  putVarint(w, prec);
+  *w++ = 0x70;  // has_opted_report_location (14) = true
+  putVarint(w, 1);
+  meshMqttPublish(meshMqttRoot + "/2/map/", 73, mr, (size_t)(w - mr));
+}
+
+static void meshMqttConnect()
+{
+  meshMqtt.setServer(meshMqttHost.c_str(), meshMqttPort);
+  meshMqtt.setBufferSize(512);
+  char cid[24];
+  snprintf(cid, sizeof(cid), "multipass-!%08x",
+           (unsigned)STATION_NODE_NUM);
+  bool ok;
+  if (meshMqttUser.length())
+    ok = meshMqtt.connect(cid, meshMqttUser.c_str(),
+                          meshMqttPass.c_str());
+  else
+    ok = meshMqtt.connect(cid);
+  if (!ok) {
+    Serial.print(F("Mesh MQTT connect failed, rc="));
+    Serial.println(meshMqtt.state());
+    return;
+  }
+  meshMqttUp = true;
+  Serial.println(F("Mesh MQTT connected"));
+  meshMqttPublishAll();
+}
+
+static void meshMqttService()
+{
+  if (!meshMqttOn || meshMqttHost.length() == 0 ||
+      WiFi.status() != WL_CONNECTED) {
+    meshMqttUp = false;
+    return;
+  }
+  if (meshMqtt.connected()) {
+    meshMqttUp = true;
+    meshMqtt.loop();
+    if (millis() - meshMqttLastPubMs >= 900000UL)  // every 15 min
+      meshMqttPublishAll();
+  } else {
+    meshMqttUp = false;
+    if ((int32_t)(millis() - meshMqttNextTryMs) >= 0) {
+      meshMqttNextTryMs = millis() + 15000;
+      meshMqttConnect();
     }
   }
 }
@@ -4035,7 +4393,9 @@ static bool mqttPromptChar(char ch)
   prefs.putUShort("mqport", mqNewPort);
   prefs.putString("mquser", mqNewUser);
   prefs.putString("mqpass", mqttLineBuf);
+  prefs.putBool("mqha", mqNewHost.length() > 0);
   prefs.end();
+  haMqttOn = mqNewHost.length() > 0;
   mqttHost = mqNewHost;
   mqttPort = mqNewPort;
   mqttUser = mqNewUser;
@@ -4423,6 +4783,7 @@ void loop()
   serviceTxQueue();
   wifiService();
   mqttService();
+  meshMqttService();
   if (rebootDueMs && (int32_t)(millis() - rebootDueMs) >= 0) {
     Serial.println(F("Rebooting to apply new settings..."));
     Serial.flush();
