@@ -102,7 +102,7 @@
 // (A=0.1, B=0.2, C=0.3, D=0.4, E=0.5; 1.0.0 = full bridge), patch
 // bumps per build handed to Chad. Release bins are named
 // multipass-stage-<x>-v<rev>.bin.
-#define FW_REV "0.12.3"
+#define FW_REV "0.12.5"
 
 // ---- Meshtastic protocol constants (SPEC.md §2) -------------------------
 // Default public-channel PSK (Meshtastic Channels.h `defaultpsk`).
@@ -1285,6 +1285,9 @@ static bool mqttUp = false;
 // its own checkbox; both may run at once on separate connections.
 static bool haMqttOn = false;
 static bool meshMqttOn = false;
+static bool meshMqttEnc = true;  // encrypt nodeinfo uplink (rev 0.12.4)
+static bool meshMqttUplink = false;  // uplink heard pkts (0.12.5, opt-in)
+static uint32_t meshUplinkCount = 0;
 static String meshMqttHost = "mqtt.meshtastic.org";
 static uint16_t meshMqttPort = 1883;
 static String meshMqttUser = "meshdev";
@@ -1339,6 +1342,8 @@ static void loadSettings()
   // so existing installs keep publishing exactly as before.
   haMqttOn = prefs.getBool("mqha", mqttHost.length() > 0);
   meshMqttOn = prefs.getBool("mqmon", false);
+  meshMqttEnc = prefs.getBool("mqenc", true);
+  meshMqttUplink = prefs.getBool("mqup", false);
   meshMqttHost = prefs.getString("mqmhost", "mqtt.meshtastic.org");
   meshMqttPort = prefs.getUShort("mqmport", 1883);
   meshMqttUser = prefs.getString("mqmuser", "meshdev");
@@ -1693,6 +1698,8 @@ static void handleSettings()
   String mquser = webServer.arg("mquser");
   String mqpass = webServer.arg("mqpass");
   bool mqmon = webServer.arg("mqmon").toInt() != 0;
+  bool mqenc = webServer.arg("mqenc").toInt() != 0;
+  bool mqup = webServer.arg("mqup").toInt() != 0;
   String mqmhost = webServer.arg("mqmhost");
   String mqmportS = webServer.arg("mqmport");
   String mqmuser = webServer.arg("mqmuser");
@@ -1764,6 +1771,8 @@ static void handleSettings()
   if (mqpass.length())  // blank password field = keep stored one
     prefs.putString("mqpass", mqpass);
   prefs.putBool("mqmon", mqmon);
+  prefs.putBool("mqenc", mqenc);
+  prefs.putBool("mqup", mqup);
   prefs.putString("mqmhost", mqmhost);
   prefs.putUShort("mqmport", (uint16_t)mqmport);
   prefs.putString("mqmuser", mqmuser);
@@ -1960,6 +1969,8 @@ static void handleJson()
   j += mqttUp ? "true" : "false";
   j += ",\"mqttMesh\":";
   j += meshMqttUp ? "true" : "false";
+  j += ",\"uplink\":";
+  j += meshUplinkCount;
   j += "}";
   sideJson(j, "radio1", kSideLF, c1, lastPkt1, noiseFloor1, 0);
   sideJson(j, "radio2", kSideLT, c2, lastPkt2, noiseFloor2, 1);
@@ -2016,6 +2027,10 @@ static void handleJson()
     j += ",\"meshHost\":\"" + meshMqttHost + "\",\"meshPort\":";
     j += meshMqttPort;
     j += ",\"meshUser\":\"" + meshMqttUser + "\"";
+    j += ",\"meshEnc\":";
+    j += meshMqttEnc ? "true" : "false";
+    j += ",\"meshUp\":";
+    j += meshMqttUplink ? "true" : "false";
     j += ",\"meshRoot\":\"" + meshMqttRoot + "\",\"lat\":";
     j += fmtCoord(meshLatI);
     j += ",\"lon\":";
@@ -2233,7 +2248,7 @@ footer a{color:var(--cyan)}
 <section class="card">
 <div class="cardhead"><h2>Messaging</h2><span class="freq" id="msgAs" style="font-size:.78rem;letter-spacing:.16em">BROADCAST &middot; AS !DC47B6D9</span></div>
 <div id="msglock">
-<p class="ex">Sending messages needs the settings code &mdash; unlock in the Settings card below (same code; one unlock covers both cards).</p>
+<p class="ex">Unlock Settings below to send.</p>
 </div>
 <div id="msgview" style="display:none">
 <div style="display:flex;gap:10px;align-items:center">
@@ -2247,13 +2262,13 @@ footer a{color:var(--cyan)}
 <button id="msgsend" class="btn lime">Send</button>
 <span id="msgstatus" class="ex"></span>
 </div>
-<p class="ex" style="margin-top:10px">A channel broadcast from the station itself, encrypted with the channel's default key like any Meshtastic text. Max 200 characters; your message also appears in the terminal above.</p>
+<p class="ex" style="margin-top:10px">Broadcast, default key. Max 200 chars.</p>
 </div>
 </section>
 <section class="card termcard">
 <div class="cardhead"><h2>Settings</h2><span class="freq" id="lockstate" style="font-size:.78rem;letter-spacing:.16em">LOCKED</span></div>
 <div id="lockview">
-<p class="ex" style="margin-bottom:12px">The stats above are open on the LAN. Changing a radio's preset, TX power (gain) or RX boost needs the settings code.</p>
+<p class="ex" style="margin-bottom:12px">Stats are open on the LAN; changes need the code.</p>
 <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
 <input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="&bull;&bull;&bull;&bull;" class="pinbox">
 <button id="unlockbtn" class="btn">Unlock settings</button>
@@ -2266,7 +2281,7 @@ footer a{color:var(--cyan)}
 <div><label class="flab">Station long name</label><input id="lname" type="text" maxlength="39" class="pinbox msgin"></div>
 <div><label class="flab">Short name</label><input id="sname" type="text" maxlength="4" class="pinbox msgin"></div>
 </div>
-<p class="ex" style="margin:0 0 14px">The name other nodes see for this station. It announces itself (nodeinfo) on both channels ~20 s after boot and hourly. Saved with the button below (stores + reboots).</p>
+<p class="ex" style="margin:0 0 14px">Name other nodes see; announced hourly.</p>
 <div class="setgrid">
 <div class="setside">
 <h3 id="settitle1">Radio 1</h3>
@@ -2278,7 +2293,7 @@ footer a{color:var(--cyan)}
 <div class="knob" id="knob1"><div class="knobpointer"></div><div class="knobcap"></div></div>
 <div><div class="knobval" id="kv1">22 dBm</div>
 <div class="kbtns"><button class="sbtn" id="kminus1">&minus;</button><button class="sbtn" id="kplus1">+</button></div>
-<p class="ex" style="margin-top:6px">Drag the knob or scroll on it.<br>High-power PA range: &minus;9 to +22 dBm.</p></div>
+<p class="ex" style="margin-top:6px">Drag or scroll. &minus;9 to +22 dBm.</p></div>
 </div>
 <label class="chk"><input type="checkbox" id="boost1"> RX boosted gain</label>
 </div>
@@ -2292,7 +2307,7 @@ footer a{color:var(--cyan)}
 <div class="knob" id="knob2"><div class="knobpointer"></div><div class="knobcap"></div></div>
 <div><div class="knobval" id="kv2">22 dBm</div>
 <div class="kbtns"><button class="sbtn" id="kminus2">&minus;</button><button class="sbtn" id="kplus2">+</button></div>
-<p class="ex" style="margin-top:6px">Drag the knob or scroll on it.<br>High-power PA range: &minus;9 to +22 dBm.</p></div>
+<p class="ex" style="margin-top:6px">Drag or scroll. &minus;9 to +22 dBm.</p></div>
 </div>
 <label class="chk"><input type="checkbox" id="boost2"> RX boosted gain</label>
 </div>
@@ -2301,12 +2316,14 @@ footer a{color:var(--cyan)}
 <div class="setgrid">
 <div class="setside">
 <label class="chk"><input type="checkbox" id="mqha"> Home Assistant MQTT</label>
-<p class="ex">Station stats to your broker for Home Assistant (serial: m).</p>
+<p class="ex">Stats for Home Assistant.</p>
 <div id="mqhafields"></div>
 </div>
 <div class="setside">
 <label class="chk"><input type="checkbox" id="mqmon"> Meshtastic MQTT (public map)</label>
-<p class="ex">Nodeinfo + map report for public mesh maps. Blank lat/lon skips the map report.</p>
+<p class="ex">Nodeinfo + map report. Blank lat/lon = no map report.</p>
+<label class="chk"><input type="checkbox" id="mqenc"> Encrypt packets</label>
+<label class="chk"><input type="checkbox" id="mqup"> Uplink heard packets</label>
 <div id="mqmfields"></div>
 </div>
 </div>
@@ -2317,12 +2334,12 @@ footer a{color:var(--cyan)}
 <button id="lockbtn" class="btn ghost">Lock</button>
 <span id="savemsg" class="ex"></span>
 </div>
-<p class="ex" style="margin-top:10px">Saving stores everything to NVS and reboots the station with the new radio settings. The same preset on both radios is refused.</p>
+<p class="ex" style="margin-top:10px">Saves to NVS and reboots.</p>
 </div>
 </section>
 <section class="card termcard">
 <div class="cardhead"><h2>Firmware Update</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">OVER-THE-AIR</span></div>
-<div id="uplock"><p class="ex">Unlock Settings above to update the firmware. An update writes the idle app slot and reboots the station; WiFi, MQTT and radio settings all survive. Use the app-only file (the one ending in -app.bin) from the release page &mdash; not the factory image.</p></div>
+<div id="uplock"><p class="ex">Unlock Settings to update. Use the -app.bin file.</p></div>
 <div id="upview" style="display:none">
 <p class="ex" style="margin-bottom:10px">Running: <b id="upinfo">&mdash;</b></p>
 <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
@@ -2331,7 +2348,7 @@ footer a{color:var(--cyan)}
 <span id="upmsg" class="ex"></span>
 </div>
 <div class="bar" style="margin-top:12px;display:none" id="upbarwrap"><i id="upbar"></i></div>
-<p class="ex" style="margin-top:10px">The image is verified before the boot slot switches &mdash; a bad or interrupted upload leaves the running firmware untouched. The serial cable remains the recovery path.</p>
+<p class="ex" style="margin-top:10px">Verified first &mdash; a bad upload changes nothing.</p>
 <div style="margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap" id="revrow">
 <button id="revbtn" class="btn ghost">Revert to the other slot</button>
 <span id="revmsg" class="ex"></span>
@@ -2343,14 +2360,14 @@ footer a{color:var(--cyan)}
 <span id="swmsg" class="ex"></span>
 </div>
 <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-<p class="ex" style="margin-top:10px">The other firmware lives in the other app slot on this board, so switching needs no internet, no NAS and no files at hand. Marketplace downloads install straight into that slot; if an update overwrites it, just download the toy again. Manual route: <a href="/flash" style="color:var(--cyan)">flash an app image directly</a> (unlock first).</p>
+<p class="ex" style="margin-top:10px">Other firmware lives in the other slot. <a href="/flash" style="color:var(--cyan)">Flash directly</a> (unlock first).</p>
 </div>
 </div>
 </section>
 </div>
 <section class="card">
 <div class="cardhead"><h2>Marketplace</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">MESHTOYS</span></div>
-<div id="mplock"><p class="ex">Unlock Settings above to browse the MeshToys catalog. Downloads are verified (size, SHA-256, identity marker, image structure) and written straight into the idle app slot; Switch boots it.</p></div>
+<div id="mplock"><p class="ex">Unlock Settings to browse MeshToys.</p></div>
 <div id="mpview" style="display:none">
 <p class="ex" id="mpinfo">Catalog not loaded yet.</p>
 <div id="mptoys"></div>
@@ -2467,7 +2484,7 @@ function applySettings(j){
     $('boost1').checked=!!s.radio1.rxBoost;     $('boost2').checked=!!s.radio2.rxBoost;
     $('lname').value=s.longName||''; $('sname').value=s.shortName||'';
     const mq=s.mqtt||{};
-    $('mqha').checked=!!mq.haOn; $('mqmon').checked=!!mq.meshOn;
+    $('mqha').checked=!!mq.haOn; $('mqmon').checked=!!mq.meshOn; $('mqenc').checked=mq.meshEnc!==false; $('mqup').checked=!!mq.meshUp;
     [['mqhost',mq.haHost],['mqport',mq.haPort||1883],['mquser',mq.haUser],['mqpass',''],['mqmhost',mq.meshHost],['mqmport',mq.meshPort||1883],['mqmuser',mq.meshUser],['mqmpass',''],['mqmroot',mq.meshRoot||'msh/US'],['mqmlat',mq.lat||''],['mqmlon',mq.lon||'']].forEach(function(p){ $(p[0]).value=p[1]||''; });
     mqGate();
     $('msglab1').textContent='Radio 1 \u2014 '+presets[s.radio1.presetId].name;
@@ -2511,13 +2528,13 @@ mqFields($('mqmfields'),[['mqmhost','Broker host'],['mqmport','Port','text',5],[
 function mqGate(){ $('mqhafields').style.opacity=$('mqha').checked?'':'0.45'; $('mqmfields').style.opacity=$('mqmon').checked?'':'0.45'; }
 $('mqha').onchange=mqGate; $('mqmon').onchange=mqGate;
 $('savebtn').onclick=async function(){ const np=$('newpin').value.trim();
-  if(np && np.length!==4){ $('savemsg').textContent='New code must be 4 digits (or left blank).'; return; }
+  if(np && np.length!==4){ $('savemsg').textContent='New code: 4 digits or blank.'; return; }
   if($('sel1').value===$('sel2').value){ $('savemsg').textContent='Both radios cannot use the same preset.'; return; }
   $('savemsg').textContent='Saving\u2026';
-  const pr={p1:$('sel1').value,p2:$('sel2').value,t1:knobVal[1],t2:knobVal[2],b1:$('boost1').checked?1:0,b2:$('boost2').checked?1:0,newpin:np,lname:$('lname').value.trim(),sname:$('sname').value.trim(),mqha:$('mqha').checked?1:0,mqmon:$('mqmon').checked?1:0};
+  const pr={p1:$('sel1').value,p2:$('sel2').value,t1:knobVal[1],t2:knobVal[2],b1:$('boost1').checked?1:0,b2:$('boost2').checked?1:0,newpin:np,lname:$('lname').value.trim(),sname:$('sname').value.trim(),mqha:$('mqha').checked?1:0,mqmon:$('mqmon').checked?1:0,mqenc:$('mqenc').checked?1:0,mqup:$('mqup').checked?1:0};
   ['mqhost','mqport','mquser','mqpass','mqmhost','mqmport','mqmuser','mqmpass','mqmroot','mqmlat','mqmlon'].forEach(function(id){ pr[id]=$(id).value.trim(); });
   try{ const r=await post('/settings',pr);
-    if(r.ok){ $('savemsg').textContent='Saved \u2014 the station is rebooting with the new settings. Give it a few seconds.'; setSig=''; }
+    if(r.ok){ $('savemsg').textContent='Saved - rebooting.'; setSig=''; }
     else $('savemsg').textContent=r.error||'Save failed.';
   }catch(e){ $('savemsg').textContent='Request failed.'; } };
 knobWire(1); knobWire(2);
@@ -2529,7 +2546,7 @@ function renderToys(j){
   const info=$('mpinfo'), box=$('mptoys'); if(!info||!box) return;
   if(j.error) info.textContent='Catalog: '+j.error;
   else if(j.fetched) info.textContent='Catalog from the MeshToys repo'+(j.updated?(' (updated '+j.updated+')'):'')+'. Downloads verify against the catalog and write straight into the idle app slot; boot the result with Switch to Image in the Firmware card.';
-  else info.textContent='No catalog cached yet - tap Refresh catalog (needs internet).';
+  else info.textContent='No catalog cached - tap Refresh.';
   const dl=j.download||{state:'idle'};
   const busy=(dl.state==='start'||dl.state==='stream');
   box.innerHTML='';
@@ -2549,18 +2566,18 @@ function renderToys(j){
     b.disabled=busy;
     b.onclick=function(){ if(t.status==='running'&&t.update) updToy(t.id); else dlToy(t.id); };
     d.appendChild(b);
-    if(t.status==='installed'){ const lb=document.createElement('button'); lb.className='btn lime'; lb.textContent='Launch'; lb.style.marginLeft='8px'; lb.disabled=busy; lb.onclick=function(){ if(!confirm('Launch '+t.name+' v'+t.installedRev+'? The board reboots into it; this firmware stays in its slot as the way back.')) return; withEscrow().then(function(ok){ if(!ok){ $('mpmsg').textContent='WiFi credentials are needed so the launched firmware can come back online.'; return; } $('mpmsg').textContent='Launching '+t.name+'...'; doSwitch('mpmsg'); }); }; d.appendChild(lb); }
+    if(t.status==='installed'){ const lb=document.createElement('button'); lb.className='btn lime'; lb.textContent='Launch'; lb.style.marginLeft='8px'; lb.disabled=busy; lb.onclick=function(){ if(!confirm('Launch '+t.name+' v'+t.installedRev+'? Board reboots into it.')) return; withEscrow().then(function(ok){ if(!ok){ $('mpmsg').textContent='WiFi credentials needed.'; return; } $('mpmsg').textContent='Launching '+t.name+'...'; doSwitch('mpmsg'); }); }; d.appendChild(lb); }
     box.appendChild(d);
   });
   const bw=$('mpbarwrap'), bar=$('mpbar');
   if(busy){ bw.style.display=''; const pct=dl.total?Math.floor(100*dl.received/dl.total):0; bar.style.width=pct+'%'; $('mpmsg').textContent='Downloading '+(dl.id||'')+' \u2026 '+pct+'%'; if(!mpTimer) mpTimer=setInterval(loadToys,2000); }
   else { bw.style.display='none'; if(mpTimer){ clearInterval(mpTimer); mpTimer=null; }
     if(dl.state==='error') $('mpmsg').textContent='Download failed: '+(dl.error||'unknown');
-    else if(dl.state==='done') $('mpmsg').textContent='Downloaded, verified and installed in the other slot - Switch to Image in the Firmware card boots it.'; }
+    else if(dl.state==='done') $('mpmsg').textContent='Installed - Switch boots it.'; }
 }
 async function dlToy(id){ $('mpmsg').textContent='Starting download\u2026'; try{ const r=await post('/toy-download',{id:id}); if(r.ok){ if(!mpTimer) mpTimer=setInterval(loadToys,2000); loadToys(); } else $('mpmsg').textContent=r.error||'Could not start the download.'; }catch(e){ $('mpmsg').textContent='Request failed.'; } }
-async function updToy(id){ if(!(await withEscrow())){ $('mpmsg').textContent='WiFi credentials are needed so the updated firmware can come back online.'; return; } mpAutoId=id; dlToy(id); }
-$('mprefresh').onclick=async function(){ $('mpmsg').textContent='Fetching catalog\u2026'; try{ const r=await post('/toys-refresh',{}); if(r.ok){ $('mpmsg').textContent='Catalog refreshed.'; loadToys(); } else $('mpmsg').textContent=r.error||'Refresh failed.'; }catch(e){ $('mpmsg').textContent='Request failed — the device did not answer. Try again.'; } };
+async function updToy(id){ if(!(await withEscrow())){ $('mpmsg').textContent='WiFi credentials needed.'; return; } mpAutoId=id; dlToy(id); }
+$('mprefresh').onclick=async function(){ $('mpmsg').textContent='Fetching catalog\u2026'; try{ const r=await post('/toys-refresh',{}); if(r.ok){ $('mpmsg').textContent='Catalog refreshed.'; loadToys(); } else $('mpmsg').textContent=r.error||'Refresh failed.'; }catch(e){ $('mpmsg').textContent='Request failed.'; } };
 loadToys();
 stats(); traffic(); setInterval(stats,5000); setInterval(traffic,2500);
 // Noise floor history graphs (rev 0.8.0)
@@ -2609,12 +2626,12 @@ window.addEventListener('resize',()=>{ drawNf(1); drawNf(2); });
 
 var PARTNER_NAME="MeshCore";
 var mpEscrow=false;
-async function withEscrow(){ if(mpEscrow) return true; var sd=prompt('WiFi network name (SSID) for the firmware you are switching to - saved on the board so it can come back online:'); if(!sd) return false; var pw=prompt('WiFi password for '+sd+':')||''; try{ const r=await post('/escrow',{ssid:sd,pass:pw}); if(r.ok){ mpEscrow=true; return true; } }catch(e){} return false; }
+async function withEscrow(){ if(mpEscrow) return true; var sd=prompt('WiFi SSID for the other firmware:'); if(!sd) return false; var pw=prompt('WiFi password for '+sd+':')||''; try{ const r=await post('/escrow',{ssid:sd,pass:pw}); if(r.ok){ mpEscrow=true; return true; } }catch(e){} return false; }
 function renderPartner(j){
   var p=j.partner||{}; var txt;
   if(p.slotPartner) txt=PARTNER_NAME+" rev "+p.slotRev+" is in the other slot \u2014 switching is just a boot flip.";
   else if(p.slotValid) txt="The other slot holds a valid firmware (an older build with no marker) \u2014 switching will boot it.";
-  else txt="Nothing bootable in the other slot yet - a Marketplace download or the manual flash page puts a firmware there.";
+  else txt="Nothing bootable in the other slot yet.";
   var si=$("swinfo"); if(si) si.textContent=txt;
   var sb=$("swbtn"); if(sb){ sb.textContent="Switch to Image"; sb.disabled=!(p.slotPartner||p.slotValid); }
   mpEscrow=!!j.escrow;
@@ -2658,8 +2675,8 @@ $("swbtn").onclick=function(){
 
 $('upbtn').onclick=function(){
   const f=$('upfile').files[0];
-  if(!f){ $('upmsg').textContent='Choose the app-only .bin first.'; return; }
-  if(!/-app\.bin$/.test(f.name) && !confirm('That file name does not end in -app.bin. Upload anyway?')) return;
+  if(!f){ $('upmsg').textContent='Choose .bin first.'; return; }
+  if(!/-app\.bin$/.test(f.name) && !confirm('Not an -app.bin name. Upload anyway?')) return;
   const fd=new FormData(); fd.append('firmware',f,f.name);
   const xhr=new XMLHttpRequest();
   xhr.open('POST','/update');
@@ -2667,10 +2684,10 @@ $('upbtn').onclick=function(){
   xhr.upload.onprogress=function(e){ if(e.lengthComputable){ $('upbar').style.width=Math.round(e.loaded/e.total*100)+'%'; } };
   xhr.onload=function(){
     $('upbtn').disabled=false;
-    if(xhr.status===200){ $('upmsg').textContent='Update written and verified - station is rebooting. Give it ~15 s, then refresh.'; $('upbar').style.width='100%'; }
+    if(xhr.status===200){ $('upmsg').textContent='Verified - rebooting, ~15 s.'; $('upbar').style.width='100%'; }
     else { let m='Update failed ('+xhr.status+').'; try{ m+=' '+JSON.parse(xhr.responseText).error; }catch(_){} $('upmsg').textContent=m; }
   };
-  xhr.onerror=function(){ $('upbtn').disabled=false; $('upmsg').textContent='Upload interrupted - the running firmware is untouched.'; };
+  xhr.onerror=function(){ $('upbtn').disabled=false; $('upmsg').textContent='Upload interrupted.'; };
   xhr.send(fd);
 };
 $("revbtn").onclick=function(){
@@ -3461,9 +3478,8 @@ static void handleFlashPage()
   if (!settingsAuthed()) {
     String h = flashPageHead();
     h += "<section class=\"c\"><h2 style=\"margin-top:0\">Locked</h2>"
-         "<p>The manual flash page needs the settings code - unlock "
-         "Settings on the <a href=\"/\">main page</a> first, then come "
-         "back.</p></section></div></body></html>";
+         "<p>Unlock Settings on the <a href=\"/\">main page</a> "
+         "first.</p></section></div></body></html>";
     webServer.send(403, "text/html", h);
     return;
   }
@@ -3474,10 +3490,9 @@ static void handleFlashPage()
   h += "<section class=\"c\"><h2 style=\"margin-top:0\">Manual flash (back door)</h2>"
        "<p>This writes the chosen file <b>directly into the idle app slot (" +
        slot + ", " + kb +
-       " KB)</b>, bypassing the marketplace: no catalog, marker or profile "
-       "checks - only a structurally valid ESP32 app image that fits the slot. "
-       "The running firmware is not touched; afterwards boot the new image "
-       "with Switch on the <a href=\"/\">main page</a>.</p>"
+       " KB)</b>, bypassing marketplace checks. Running firmware "
+       "untouched; boot it with Switch on the "
+       "<a href=\"/\">main page</a>.</p>"
        "<form method=\"POST\" action=\"/flash-upload\" enctype=\"multipart/form-data\">"
        "<p><input type=\"file\" name=\"firmware\" accept=\".bin\"></p>"
        "<p><button class=\"btn\" type=\"submit\">Upload &amp; write idle slot</button></p>"
@@ -4195,10 +4210,27 @@ static void putLenField(uint8_t *&w, uint8_t tag, const void *p,
   w += len;
 }
 
-// Wrap a decoded MeshPacket (portnum + payload) in a
-// ServiceEnvelope for channel "LongFast" and publish it.
+// MeshPacket from/to are fixed32 on the wire (tags 0x0D/0x15),
+// as seen in real gateway captures — not varints.
+static void putFixed32(uint8_t *&w, uint8_t tag, uint32_t v)
+{
+  *w++ = tag;
+  memcpy(w, &v, 4);
+  w += 4;
+}
+
+// Wrap a MeshPacket (portnum + payload) in a ServiceEnvelope
+// for channel "LongFast" and publish it. With enc=true the Data
+// protobuf is AES-128-CTR encrypted under the default LongFast
+// PSK exactly as upstream does with mqtt.encryption_enabled
+// (CryptoEngine::encryptPacket: nonce = packet id u64 LE, then
+// from-node at offset 8, extraNonce 0) and carried in
+// MeshPacket.encrypted (5) with channel hash in field 3 — the
+// form Canadaverse-style ingestors expect. Map reports stay
+// decoded, matching upstream.
 static void meshMqttPublish(const String &topic, uint32_t portnum,
-                            const uint8_t *payload, size_t payloadLen)
+                            const uint8_t *payload, size_t payloadLen,
+                            bool enc)
 {
   uint8_t data[192];
   uint8_t *w = data;
@@ -4207,16 +4239,34 @@ static void meshMqttPublish(const String &topic, uint32_t portnum,
   putLenField(w, 0x12, payload, payloadLen);  // Data.payload (2)
   size_t dataLen = (size_t)(w - data);
 
-  uint8_t pkt[224];
-  w = pkt;
-  *w++ = 0x08;  // MeshPacket.from (1)
-  putVarint(w, STATION_NODE_NUM);
-  *w++ = 0x10;  // MeshPacket.to (2) = broadcast
-  putVarint(w, 0xFFFFFFFFu);
-  putLenField(w, 0x22, data, dataLen);  // MeshPacket.decoded (4)
   uint32_t id = esp_random();
   if (id == 0)
     id = 1;
+  if (enc) {
+    uint32_t from = STATION_NODE_NUM;
+    uint8_t nonce[16] = {0};
+    memcpy(nonce, &id, 4);
+    memcpy(nonce + 8, &from, 4);
+    uint8_t streamBlock[16] = {0};
+    size_t ncOff = 0;
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    mbedtls_aes_setkey_enc(&aes, kDefaultPsk, 128);
+    mbedtls_aes_crypt_ctr(&aes, dataLen, &ncOff, nonce,
+                          streamBlock, data, data);
+    mbedtls_aes_free(&aes);
+  }
+
+  uint8_t pkt[224];
+  w = pkt;
+  putFixed32(w, 0x0D, STATION_NODE_NUM);  // from (1)
+  putFixed32(w, 0x15, 0xFFFFFFFFu);       // to (2) = broadcast
+  if (enc) {
+    *w++ = 0x18;  // MeshPacket.channel (3) = LongFast hash
+    putVarint(w, channelHash(kNameLF));
+    putLenField(w, 0x2A, data, dataLen);  // encrypted (5)
+  } else
+    putLenField(w, 0x22, data, dataLen);  // decoded (4)
   *w++ = 0x30;  // MeshPacket.id (6)
   putVarint(w, id);
   *w++ = 0x48;  // MeshPacket.hop_limit (9)
@@ -4242,7 +4292,8 @@ static void meshMqttPublishAll()
   snprintf(gw, sizeof(gw), "!%08x", (unsigned)STATION_NODE_NUM);
   uint8_t upl[96];
   size_t ul = buildUserPayload(upl);
-  meshMqttPublish(meshMqttRoot + "/2/e/LongFast/" + gw, 4, upl, ul);
+  meshMqttPublish(meshMqttRoot + "/2/e/LongFast/" + gw, 4, upl, ul,
+                  meshMqttEnc);
   if (meshLatI == 0 && meshLonI == 0)
     return;  // no position entered: nodeinfo only, no map report
   // MapReport (mqtt.proto): 1 long_name, 2 short_name, 3 role,
@@ -4281,7 +4332,99 @@ static void meshMqttPublishAll()
   putVarint(w, prec);
   *w++ = 0x70;  // has_opted_report_location (14) = true
   putVarint(w, 1);
-  meshMqttPublish(meshMqttRoot + "/2/map/", 73, mr, (size_t)(w - mr));
+  meshMqttPublish(meshMqttRoot + "/2/map/", 73, mr, (size_t)(w - mr),
+                  false);
+}
+
+
+// Gateway uplink (0.12.5): forward a first-sighting LongFast
+// packet heard on Radio 1 to the broker, mirroring upstream
+// gateway behaviour. Encrypted mode forwards the raw on-air
+// ciphertext untouched; decoded mode decrypts with the default
+// PSK and skips anything that does not parse as Data.
+static void meshMqttUplinkPkt(uint32_t from, uint32_t to, uint32_t id,
+                              uint8_t hopLimit, uint8_t hopStart,
+                              const uint8_t *pay, size_t payLen)
+{
+  static uint32_t winStart = 0;
+  static uint8_t winCount = 0;
+  if (!meshMqttUplink || !meshMqttOn || !meshMqtt.connected())
+    return;
+  if (payLen == 0 || payLen > 240)
+    return;
+  uint32_t now = millis();
+  if (now - winStart >= 60000UL) {
+    winStart = now;
+    winCount = 0;
+  }
+  if (winCount >= 20)  // broker/loop guard: max 20 uplinks/min
+    return;
+  uint8_t plain[240];
+  const uint8_t *body = pay;
+  if (!meshMqttEnc) {
+    uint8_t nonce[16] = {0};
+    memcpy(nonce, &id, 4);
+    memcpy(nonce + 8, &from, 4);
+    uint8_t streamBlock[16] = {0};
+    size_t ncOff = 0;
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    mbedtls_aes_setkey_enc(&aes, kDefaultPsk, 128);
+    mbedtls_aes_crypt_ctr(&aes, payLen, &ncOff, nonce, streamBlock,
+                          pay, plain);
+    mbedtls_aes_free(&aes);
+    // Must parse as Data{portnum 1..511, payload} or skip.
+    const uint8_t *q = plain, *qend = plain + payLen;
+    uint64_t tag, v;
+    bool sawPort = false, sawPay = false;
+    while (q < qend) {
+      if (!pbVarint(q, qend, tag))
+        return;
+      uint32_t field = (uint32_t)(tag >> 3), wire = (uint32_t)(tag & 7);
+      if (field == 1 && wire == 0) {
+        if (!pbVarint(q, qend, v) || v == 0 || v > 511)
+          return;
+        sawPort = true;
+      } else if (field == 2 && wire == 2) {
+        if (!pbVarint(q, qend, v) || (uint64_t)(qend - q) < v)
+          return;
+        q += (size_t)v;
+        sawPay = true;
+      } else if (!pbSkip(q, qend, wire))
+        return;
+    }
+    if (!sawPort || !sawPay)
+      return;
+    body = plain;
+  }
+  uint8_t pkt[272];
+  uint8_t *w = pkt;
+  putFixed32(w, 0x0D, from);  // from (1)
+  putFixed32(w, 0x15, to);    // to (2)
+  if (meshMqttEnc) {
+    *w++ = 0x18;  // channel (3) = LongFast hash
+    putVarint(w, channelHash(kNameLF));
+    putLenField(w, 0x2A, body, payLen);  // encrypted (5), as heard
+  } else
+    putLenField(w, 0x22, body, payLen);  // decoded (4)
+  *w++ = 0x30;  // id (6)
+  putVarint(w, id);
+  *w++ = 0x48;  // hop_limit (9), as received
+  putVarint(w, hopLimit);
+  *w++ = 0x78;  // hop_start (15), as received
+  putVarint(w, hopStart);
+  size_t pktLen = (size_t)(w - pkt);
+  char gw[12];
+  snprintf(gw, sizeof(gw), "!%08x", (unsigned)STATION_NODE_NUM);
+  uint8_t env[320];
+  w = env;
+  putLenField(w, 0x0A, pkt, pktLen);    // envelope.packet (1)
+  putLenField(w, 0x12, "LongFast", 8);  // channel_id (2)
+  putLenField(w, 0x1A, gw, 9);          // gateway_id (3)
+  meshMqtt.publish((meshMqttRoot + "/2/e/LongFast/" + gw).c_str(),
+                   env, (size_t)(w - env), false);
+  winCount++;
+  meshUplinkCount++;
 }
 
 static void meshMqttConnect()
@@ -4291,12 +4434,18 @@ static void meshMqttConnect()
   char cid[24];
   snprintf(cid, sizeof(cid), "multipass-!%08x",
            (unsigned)STATION_NODE_NUM);
+  // Presence like upstream: LWT "offline", publish "online" on
+  // <root>/2/stat/!<nodeid> (retained).
+  String statTopic = meshMqttRoot + "/2/stat/" +
+                     String(cid + 10);  // skip "multipass-"
   bool ok;
   if (meshMqttUser.length())
     ok = meshMqtt.connect(cid, meshMqttUser.c_str(),
-                          meshMqttPass.c_str());
+                          meshMqttPass.c_str(), statTopic.c_str(),
+                          0, true, "offline");
   else
-    ok = meshMqtt.connect(cid);
+    ok = meshMqtt.connect(cid, statTopic.c_str(), 0, true,
+                          "offline");
   if (!ok) {
     Serial.print(F("Mesh MQTT connect failed, rc="));
     Serial.println(meshMqtt.state());
@@ -4304,6 +4453,7 @@ static void meshMqttConnect()
   }
   meshMqttUp = true;
   Serial.println(F("Mesh MQTT connected"));
+  meshMqtt.publish(statTopic.c_str(), "online", true);
   meshMqttPublishAll();
 }
 
@@ -4519,6 +4669,12 @@ static void handleRx(LR1121 &radio, const SideConfig &cfg, Counters &cnt,
           cnt.newPkt++;
         if (hopLimit == 0)
           cnt.hop0++;
+        // Gateway uplink: first sighting, Radio 1, LongFast
+        // channel only; never our own originated packets.
+        if (!dup && sideNum == 1 && hash == 0x08 &&
+            from != STATION_NODE_NUM)
+          meshMqttUplinkPkt(from, to, id, hopLimit, hopStart,
+                            buf + 16, (size_t)(len - 16));
       } else {
         cnt.hashMiss++;
       }
@@ -4664,14 +4820,9 @@ void setup()
   if (listen2)
     startRx(radio2, femRx2, "R2");
 
-  Serial.println(F("Listening on BOTH radios. Send 1 for R1 only, "
-                   "2 for R2 only, s for stats, c to clear the "
-                   "seen-table, h for help."));
-  Serial.println(F("Forwarding (r or web toggles): first sighting of a "
-                   "packet is bridged cross-side, then repeated "
-                   "same-side, hop -1 each. Guards: 6 s/min TX duty "
-                   "per side, 20 bridges/min per direction. "
-                   "ANSI colour OFF (a enables it)."));
+  Serial.println(F("Listening on BOTH radios. 1/2 listen-only, "
+                   "s stats, c clear seen, h help, r forwarding, "
+                   "a ANSI colour."));
   prefs.begin("multipass", true);
   wifiSsid = prefs.getString("wssid", "");
   wifiPass = prefs.getString("wpass", "");
