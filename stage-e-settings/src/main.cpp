@@ -55,6 +55,11 @@
     w  set the WiFi credentials for the dashboard (stored in NVS)
     h  print this help
 
+  Rev 0.12.8: serial 'w' credentials are tried first and saved
+  (NVS + meshtoy escrow) only after a successful connect, like
+  Improv since 0.12.7; on failure the previous credentials are
+  restored and reconnected, nothing bad persisted.
+
   Flash like the other bench sketches: hold BOOT, power up, upload,
   power-cycle without BOOT. Antennas on before power, always.
 */
@@ -102,7 +107,7 @@
 // (A=0.1, B=0.2, C=0.3, D=0.4, E=0.5; 1.0.0 = full bridge), patch
 // bumps per build handed to Chad. Release bins are named
 // multipass-stage-<x>-v<rev>.bin.
-#define FW_REV "0.12.7"
+#define FW_REV "0.12.8"
 
 // ---- Meshtastic protocol constants (SPEC.md §2) -------------------------
 // Default public-channel PSK (Meshtastic Channels.h `defaultpsk`).
@@ -1197,6 +1202,14 @@ static void decodeAndLog(const char *sideTag, uint32_t from, uint32_t to,
 static WebServer webServer(80);
 static Preferences prefs;
 static String wifiSsid, wifiPass;
+// Credential trial (0.12.8): wifiSsid/wifiPass hold unproven creds
+// while improvPending (Improv or serial 'w'); improvOld* is the
+// restore point (RAM only). Nothing persists until the connect
+// succeeds (improvService() decides). Passwords are never logged.
+static bool improvPending = false;
+static bool trialImprov = false;  // trial came from Improv RPC
+static uint32_t improvDeadline = 0;
+static String improvOldSsid, improvOldPass;
 
 // ---- WiFi credential escrow (MeshToys SPEC 6.7) ---------------------------
 // The shared NVS namespace "meshtoy" (keys wssid/wpass) lets any
@@ -1224,7 +1237,7 @@ static void escrowWrite(const String &ssid, const String &pass)
 static void escrowMirrorOnce()
 {
   static bool done = false;
-  if (done) return;
+  if (done || improvPending) return;  // never mirror unproven creds
   done = true;
   if (wifiSsid.length() == 0) return;
   Preferences p;
@@ -4303,7 +4316,8 @@ static uint8_t wifiScan()
   return scanCount;
 }
 
-// Persist wifiSsid/wifiPass to NVS + meshtoy escrow (as 'w' always has).
+// Persist wifiSsid/wifiPass to NVS + meshtoy escrow. Called only
+// once a credential trial has connected (improvService()).
 static void wifiPersist()
 {
   prefs.begin("multipass", false);
@@ -4313,8 +4327,14 @@ static void wifiPersist()
   escrowWrite(wifiSsid, wifiPass);
 }
 
+static void wifiTrialStart(const String &ssid, const String &pass,
+                           bool fromImprov);  // Improv block below
 static void wifiPromptStart()
 {
+  if (improvPending) {
+    Serial.println(F("WiFi setup in progress - try 'w' again shortly"));
+    return;
+  }
   wifiPrompt = 1;
   wifiLineBuf = "";
   Serial.println(F("Scanning WiFi (blank=cancel)..."));
@@ -4365,14 +4385,11 @@ static bool wifiPromptChar(char ch)
     return true;
   }
   wifiPrompt = 0;
-  wifiSsid = wifiNewSsid;
-  wifiPass = wifiLineBuf;
+  Serial.print(F("Trying "));
+  Serial.print(wifiNewSsid);
+  Serial.println(F(" - saved only if it connects"));
+  wifiTrialStart(wifiNewSsid, wifiLineBuf, false);
   wifiLineBuf = "";
-  wifiPersist();
-  Serial.print(F("Saved. Connecting to "));
-  Serial.println(wifiSsid);
-  WiFi.disconnect();
-  wifiBegin();
   return true;
 }
 
@@ -4389,9 +4406,26 @@ static uint8_t improvRxState = 0, improvRxType = 0, improvRxLen = 0;
 static uint16_t improvRxAt = 0;
 static uint8_t improvRx[128], improvOut[160];
 static uint8_t improvOutLen = 0;
-static uint32_t improvRxMs = 0, improvDeadline = 0;
-static bool improvPending = false;
-static String improvOldSsid, improvOldPass;
+static uint32_t improvRxMs = 0;
+
+// Start trying new creds (RAM only), from Improv or serial 'w'.
+// A retry mid-trial keeps the true restore point. Caller sends
+// Improv state 0x03 first if the trial came from Improv.
+static void wifiTrialStart(const String &ssid, const String &pass,
+                           bool fromImprov)
+{
+  if (!improvPending) {
+    improvOldSsid = wifiSsid;
+    improvOldPass = wifiPass;
+  }
+  wifiSsid = ssid;
+  wifiPass = pass;
+  improvPending = true;
+  trialImprov = fromImprov;
+  improvDeadline = millis() + 30000;
+  WiFi.disconnect();
+  wifiBegin();
+}
 
 static void improvSend(uint8_t type, const uint8_t *d, uint8_t len)
 {
@@ -4450,17 +4484,9 @@ static void improvRpc()
       improvSend1(2, 1);
       return;
     }
-    if (!improvPending) {  // keep the true restore point on a retry
-      improvOldSsid = wifiSsid;
-      improvOldPass = wifiPass;
-    }
-    wifiSsid = String((const char *)improvRx + 3, sl);
-    wifiPass = String((const char *)improvRx + 4 + sl, pl);
-    improvPending = true;
-    improvDeadline = millis() + 30000;
     improvSetState(3);
-    WiFi.disconnect();
-    wifiBegin();
+    wifiTrialStart(String((const char *)improvRx + 3, sl),
+                   String((const char *)improvRx + 4 + sl, pl), true);
   } else if (cmd == 2) {
     improvSend1(1, improvState);
     if (improvState == 4) improvUrlResult(2);
@@ -4551,8 +4577,13 @@ static void improvService()
       improvOldSsid = "";
       improvOldPass = "";
       wifiPersist();  // NVS + meshtoy escrow, only once it works
-      improvSetState(4);
-      improvUrlResult(1);
+      if (trialImprov) {
+        improvSetState(4);
+        improvUrlResult(1);
+      } else {
+        Serial.print(F("WiFi saved: "));
+        Serial.println(wifiSsid);
+      }
     } else if ((int32_t)(millis() - improvDeadline) >= 0) {
       improvPending = false;
       wifiSsid = improvOldSsid;
@@ -4561,8 +4592,13 @@ static void improvService()
       improvOldPass = "";
       WiFi.disconnect();
       if (wifiSsid.length()) wifiBegin();
-      improvSend1(2, 3);  // unable to connect
-      improvSetState(2);
+      if (trialImprov) {
+        improvSend1(2, 3);  // unable to connect
+        improvSetState(2);
+      } else {
+        Serial.println(F("WiFi connect failed - previous credentials "
+                         "restored, nothing saved"));
+      }
     }
   } else if (improvState == 2 && wifiSsid.length() &&
              WiFi.status() == WL_CONNECTED) {
