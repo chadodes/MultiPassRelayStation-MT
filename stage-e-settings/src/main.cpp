@@ -102,7 +102,7 @@
 // (A=0.1, B=0.2, C=0.3, D=0.4, E=0.5; 1.0.0 = full bridge), patch
 // bumps per build handed to Chad. Release bins are named
 // multipass-stage-<x>-v<rev>.bin.
-#define FW_REV "0.12.6"
+#define FW_REV "0.12.7"
 
 // ---- Meshtastic protocol constants (SPEC.md §2) -------------------------
 // Default public-channel PSK (Meshtastic Channels.h `defaultpsk`).
@@ -409,7 +409,7 @@ static int txQueueDepth();  // defined with the TX queue, below
 
 static void printStats()
 {
-  Serial.println(F("--- counters ---"));
+  Serial.println(F("counters"));
   Serial.print(F("R1 LongFast : rx="));
   Serial.print(c1.rx);
   Serial.print(F(" valid="));
@@ -462,13 +462,13 @@ static void printStats()
   Serial.print(c2.hop0);
   Serial.print(F(" short="));
   Serial.println(c2.tooShort);
-  Serial.print(F("seen-table: "));
+  Serial.print(F("seen: "));
   Serial.print(seenStored);
-  Serial.println(F("/256 entries held"));
-  Serial.print(F("tx-queue: "));
+  Serial.println(F("/256"));
+  Serial.print(F("txq: "));
   Serial.print(txQueueDepth());
-  Serial.println(F("/6 jobs held"));
-  Serial.print(F("radios: R1 "));
+  Serial.println(F("/6"));
+  Serial.print(F("R1 "));
   Serial.print(kSideLF.preset);
   Serial.print(F(" @ "));
   Serial.print(kSideLF.txPower);
@@ -476,16 +476,14 @@ static void printStats()
   Serial.print(kSideLT.preset);
   Serial.print(F(" @ "));
   Serial.print(kSideLT.txPower);
-  Serial.println(F(" dBm (web settings: 4-digit code)"));
+  Serial.println(F(" dBm"));
 }
 
 static void printHelp()
 {
-  Serial.println(F("commands: 1 = R1 only, 2 = R2 only, "
-                   "b = both, s = stats, c = clear seen-table, "
-                   "a = ANSI colour on/off, r = forwarding on/off, "
-                   "w = set WiFi credentials, m = MQTT broker setup, "
-                   "p = reset web settings code to 1234, h = help"));
+  Serial.println(F("commands: 1/2/b listen, s stats, c clear seen, "
+                   "a ANSI, r forwarding, w WiFi, m MQTT, "
+                   "p reset code 1234, h help"));
 }
 
 // FEM switches. Radio 1 drives both its TX and RX lines; Radio 2's
@@ -695,9 +693,9 @@ static void cancelRepeatFor(int sideNum, uint32_t from, uint32_t id)
       Counters &cnt = (sideNum == 1) ? c1 : c2;
       cnt.txSuppressed++;
       Serial.print(sideNum == 1 ? F("R1") : F("R2"));
-      Serial.print(F(" repeat suppressed for id=0x"));
+      Serial.print(F(" repeat suppressed id=0x"));
       printHex32(id);
-      Serial.println(F(" (heard again first — another repeater won)"));
+      Serial.println(F(" (another repeater won)"));
       return;
     }
   }
@@ -735,7 +733,7 @@ static void fireTx(TxJob &job)
     job.active = false;
     cnt.txGuard++;
     Serial.print(side);
-    Serial.println(F(" TX dropped (duty guard)"));
+    Serial.println(F(" TX dropped (duty)"));
     return;
   }
   // Bridge rate limit, per direction.
@@ -744,7 +742,7 @@ static void fireTx(TxJob &job)
     job.active = false;
     cnt.txGuard++;
     Serial.print(side);
-    Serial.println(F(" bridge dropped (rate guard)"));
+    Serial.println(F(" bridge dropped (rate)"));
     return;
   }
 
@@ -1140,7 +1138,7 @@ static void decodeAndLog(const char *sideTag, uint32_t from, uint32_t to,
       logPush(head + coords);
       mqttPublishPosition(sideTag, who, lat, lon);
     } else {
-      logPush(head + " position update");
+      logPush(head + " position");
     }
   } else if (portnum == 67) {  // TELEMETRY_APP
     logPush(head + telemetrySummary(payload, payloadLen));
@@ -1236,8 +1234,7 @@ static void escrowMirrorOnce()
   if (curS != wifiSsid || curP != wifiPass) {
     p.putString("wssid", wifiSsid);
     p.putString("wpass", wifiPass);
-    Serial.println(F("Multipass: mirrored WiFi credentials into the "
-                     "meshtoy escrow"));
+    Serial.println(F("WiFi creds mirrored to meshtoy escrow"));
   }
   p.end();
 }
@@ -1274,8 +1271,7 @@ static void adoptWifiCreds()
     q.putString("wpass", p);
     q.end();
   }
-  Serial.println(F("Multipass: adopted WiFi credentials from the "
-                   "MeshToys escrow"));
+  Serial.println(F("WiFi creds adopted from MeshToys escrow"));
 }
 static String mqttHost, mqttUser, mqttPass;
 static uint16_t mqttPort = 1883;
@@ -1378,7 +1374,7 @@ static void handleUnlock()
 {
   if ((int32_t)(millis() - pinLockoutUntil) < 0) {
     webServer.send(200, "application/json",
-                   "{\"ok\":false,\"error\":\"Too many tries - wait a minute.\"}");
+                   "{\"ok\":false,\"error\":\"Too many tries - wait 1 min.\"}");
     return;
   }
   if (webServer.arg("pin") == settingsPin) {
@@ -1584,7 +1580,7 @@ static void serviceBeacon()
   size_t n2 = buildDataPacket(kSideLT.hash, 4, upl, ul, id, pkt);
   enqueueRaw(2, pkt, n2, STATION_NODE_NUM, id, 1100);
   logPush(clockStamp() + " You -> both: nodeinfo (" + stationLongName + ")");
-  Serial.println(F("Nodeinfo beacon queued on both sides"));
+  Serial.println(F("Nodeinfo beacon queued"));
 }
 
 static void handleSend()
@@ -1602,7 +1598,7 @@ static void handleSend()
   }
   if (text.length() == 0 || text.length() > 200) {
     webServer.send(400, "application/json",
-                   "{\"ok\":false,\"error\":\"Message must be 1-200 characters.\"}");
+                   "{\"ok\":false,\"error\":\"Message must be 1-200 chars.\"}");
     return;
   }
   if (tgt != "1" && tgt != "2" && tgt != "both") {
@@ -1628,7 +1624,7 @@ static void handleSend()
   }
   if (!ok) {
     webServer.send(503, "application/json",
-                   "{\"ok\":false,\"error\":\"TX queue full - wait a few seconds and retry.\"}");
+                   "{\"ok\":false,\"error\":\"TX queue full - retry shortly.\"}");
     return;
   }
   if (tgt == "1" || tgt == "both")
@@ -1723,17 +1719,17 @@ static void handleSettings()
   if (p1 < 0 || p1 >= NUM_PRESETS || p2 < 0 || p2 >= NUM_PRESETS)
     err = "Unknown preset.";
   else if (p1 == p2)
-    err = "Both radios cannot use the same preset.";
+    err = "Radios need different presets.";
   else if (t1 < -9 || t1 > 22 || t2 < -9 || t2 > 22)
-    err = "TX power out of range (-9..22 dBm).";
+    err = "TX power -9..22 dBm.";
   else if (newpin.length() > 0 && (newpin.length() != 4 || !allDigits(newpin)))
-    err = "New code must be exactly 4 digits.";
+    err = "New code: 4 digits.";
   else if (lname.length() < 1 || lname.length() > 39 ||
            sname.length() < 1 || sname.length() > 4)
-    err = "Long name 1-39 chars, short name 1-4 chars.";
+    err = "Long 1-39, short 1-4 chars.";
   else if (lname.indexOf('"') >= 0 || lname.indexOf('\\') >= 0 ||
            sname.indexOf('"') >= 0 || sname.indexOf('\\') >= 0)
-    err = "Names cannot contain quotes or backslashes.";
+    err = "Names: no quotes/backslashes.";
   else if (mqhost.length() > 63 || mquser.length() > 63 ||
            mqmhost.length() > 63 || mqmuser.length() > 63 ||
            mqmroot.length() > 31)
@@ -1742,9 +1738,9 @@ static void handleSettings()
            badMqttField(mqmhost) || badMqttField(mqmuser) ||
            badMqttField(mqmroot) || mqmroot.indexOf('#') >= 0 ||
            mqmroot.indexOf('+') >= 0)
-    err = "Bad character in an MQTT field.";
+    err = "Bad MQTT character.";
   else if (mqport < 1 || mqport > 65535 || mqmport < 1 || mqmport > 65535)
-    err = "MQTT port out of range.";
+    err = "MQTT port invalid.";
   else if (!coordOk || mqmlat < -900000000 || mqmlat > 900000000 ||
            mqmlon < -1800000000 || mqmlon > 1800000000)
     err = "Lat -90..90, lon -180..180.";
@@ -2076,7 +2072,7 @@ static void sideHtml(String &h, const char *title, const SideConfig &cfg,
   h += c.hop0;
   h += "</td></tr></table><p>Noise floor: ";
   h += (noise == 0.0f) ? String("—") : String(noise, 1) + " dBm";
-  h += " &middot; Channel utilisation (60 s): ";
+  h += " &middot; Channel util. (60 s): ";
   h += String(utilPercent(sideIdx, millis()), 1);
   h += " %<br>Last packet: ";
   if (!lp.valid) {
@@ -2103,618 +2099,334 @@ static void sideHtml(String &h, const char *title, const SideConfig &cfg,
   h += "</p>";
 }
 
-static const char kPage[] PROGMEM = R"MPAGE(<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Multipass Relay Station</title>
-<style>
-:root{--card:#0A1836;--card2:#0D2050;--line:#1E3A6E;--txt:#EDF2FF;--mut:#93A5CC;--lime:#A9D92B;--cyan:#2BB7C6;--term:#020B06;--phos:#46FF7A}
-*{box-sizing:border-box}
-body{margin:0;font-family:system-ui,'Segoe UI',Roboto,sans-serif;color:var(--txt);background:linear-gradient(155deg,#04081A 0%,#071227 52%,#0A1E46 100%);min-height:100vh}
-body::before{content:"";position:fixed;inset:0;background-image:linear-gradient(rgba(90,130,220,.06) 1px,transparent 1px),linear-gradient(90deg,rgba(90,130,220,.06) 1px,transparent 1px);background-size:44px 44px;pointer-events:none}
-body::after{content:"";position:fixed;inset:0;background:radial-gradient(900px 480px at 88% -8%,rgba(38,90,200,.35),transparent 60%);pointer-events:none}
-.wrap{position:relative;max-width:1180px;margin:0 auto;padding:28px 18px 40px}
-header.top{display:flex;flex-wrap:wrap;align-items:flex-end;gap:14px 26px;margin-bottom:18px}
-.mark{width:46px;height:46px;border-radius:12px;background:linear-gradient(140deg,var(--lime),#6FA316);display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:900;color:#0A1402;box-shadow:0 6px 22px rgba(169,217,43,.35)}
-h1{font-size:1.65rem;margin:0;line-height:1.1;font-weight:800}
-h1 .thin{color:var(--lime)}
-.tag{color:var(--cyan);font-size:.72rem;letter-spacing:.32em;text-transform:uppercase;margin-top:5px;font-weight:600}
-.pills{display:flex;flex-wrap:wrap;gap:8px;margin-left:auto;flex-basis:100%;justify-content:flex-end}
-.protos{display:flex;gap:10px;margin-left:auto;align-self:center}
-.proto{font-size:.8rem;font-weight:800;letter-spacing:.18em;padding:8px 16px;border-radius:999px;border:1px solid var(--line);white-space:nowrap}
-.proto.on{color:var(--lime);border-color:var(--lime);text-shadow:0 0 9px rgba(169,217,43,.95),0 0 26px rgba(169,217,43,.55);box-shadow:0 0 16px rgba(169,217,43,.35),inset 0 0 10px rgba(169,217,43,.14)}
-.proto.off{color:var(--mut);opacity:.42}
-.proto svg{width:14px;height:14px;vertical-align:-2px;margin-right:7px}
-.proto.on svg{filter:drop-shadow(0 0 4px rgba(169,217,43,.9))}
-.pill{background:rgba(13,32,80,.65);border:1px solid var(--line);border-radius:99px;padding:7px 13px;font-size:.8rem;color:var(--mut);white-space:nowrap}
-.pill b{color:var(--txt);font-weight:700}
-.pill.on{border-color:rgba(169,217,43,.55);color:var(--lime);font-weight:700}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-@media(max-width:820px){.grid{grid-template-columns:1fr}}
-.card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);border-radius:16px;padding:20px 22px;box-shadow:0 12px 32px rgba(0,0,0,.35)}
-.cardhead{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:14px}
-.cardhead h2{margin:0;font-size:1.02rem;letter-spacing:.22em;text-transform:uppercase;color:#fff}
-.freq{margin-left:auto;color:var(--cyan);font-weight:700;font-size:1.05rem}
-.kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:6px 0 16px}
-@media(max-width:520px){.kpis{grid-template-columns:repeat(3,1fr)}}
-.kpi{background:rgba(4,10,28,.55);border:1px solid rgba(30,58,110,.7);border-radius:12px;padding:10px 6px 8px;text-align:center}
-.num{font-size:2.1rem;font-weight:800;line-height:1.05;color:#fff;font-variant-numeric:tabular-nums}
-.num.lime{color:var(--lime)}.num.cyan{color:var(--cyan)}
-.lab{font-size:.62rem;letter-spacing:.16em;text-transform:uppercase;color:var(--mut);margin-top:3px}
-.meter{margin:10px 0}
-.meter .row{display:flex;justify-content:space-between;align-items:baseline}
-.meter .name{font-size:.7rem;letter-spacing:.18em;text-transform:uppercase;color:var(--mut)}
-.meter .val{font-size:1.25rem;font-weight:800}
-.bar{height:9px;background:#050D24;border:1px solid var(--line);border-radius:99px;margin-top:5px;overflow:hidden}
-.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--cyan),var(--lime));border-radius:99px;transition:width .6s}
-.last{font-size:.92rem;margin:14px 0 4px}
-.ex{font-size:.78rem;color:var(--mut);margin:0}
-.termcard{grid-column:1/-1}
-.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--lime);box-shadow:0 0 10px var(--lime);margin-right:9px;animation:pulse 2s infinite}
-@keyframes pulse{50%{opacity:.35}}
-#term{background:var(--term);border:1px solid #14532D;border-radius:12px;padding:14px 16px;height:330px;overflow-y:auto;font-family:ui-monospace,'Cascadia Mono',Menlo,Consolas,monospace;font-size:.93rem;line-height:1.55;color:var(--phos);text-shadow:0 0 7px rgba(70,255,122,.4);box-shadow:inset 0 0 60px rgba(0,0,0,.75);background-image:repeating-linear-gradient(0deg,rgba(255,255,255,.025) 0 1px,transparent 1px 3px)}
-#term .line{white-space:pre-wrap;word-break:break-word}
-#termgrip{height:16px;display:flex;align-items:center;justify-content:center;cursor:ns-resize;touch-action:none}
-#termgrip span{display:block;width:52px;height:5px;border-radius:3px;background:#14532D}
-#termgrip:hover span{background:var(--lime)}
-.nfgraph{margin-top:10px}
-.nfgraph canvas{width:100%;height:64px;display:block;background:rgba(2,6,17,.55);border:1px solid rgba(143,163,200,.25);border-radius:8px}
-.nfbtns{display:flex;gap:6px;margin-top:6px;align-items:center}
-.nfbtns .lab2{font-size:.72rem;letter-spacing:.14em;color:#8FA3C8;text-transform:uppercase;margin-right:2px}
-.nfbtns button{background:transparent;border:1px solid rgba(143,163,200,.35);color:#8FA3C8;border-radius:20px;padding:2px 10px;font-size:.74rem;cursor:pointer}
-.nfbtns button.on{background:var(--lime);color:#0A1428;border-color:var(--lime);font-weight:700}
-#upfile{min-width:320px;flex:1 1 auto;max-width:560px}
-#term .dimline{color:#2E9E57;text-shadow:none}
-#term a.maplink{color:#57B6FF;text-decoration:underline;text-underline-offset:3px;cursor:pointer;text-shadow:0 0 7px rgba(87,182,255,.45)}
-#term a.maplink:hover{color:#9AD4FF}
-.cursor{display:inline-block;width:9px;height:1.02em;background:var(--phos);vertical-align:text-bottom;animation:blink 1.06s steps(1) infinite;box-shadow:0 0 8px rgba(70,255,122,.6)}
-@keyframes blink{50%{opacity:0}}
-select{background:#050D24;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:9px 11px;font-size:1rem;width:100%}
-.pinbox{background:#050D24;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:9px 11px;width:140px;text-align:center;letter-spacing:.4em;font-size:1.15rem}
-.btn{background:#12295C;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:10px 16px;font-size:.95rem;cursor:pointer}
-.btn.lime{background:linear-gradient(140deg,var(--lime),#7FB01B);color:#0A1402;font-weight:800;border:none}
-.btn.ghost{background:transparent}
-.sbtn{width:34px;height:34px;border-radius:8px;background:#12295C;color:var(--txt);border:1px solid var(--line);font-size:1.1rem;cursor:pointer}
-.setgrid{display:grid;grid-template-columns:1fr 1fr;gap:22px}
-.fwdrow{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;padding:11px 13px;border:1px solid var(--line);border-radius:12px;background:rgba(13,32,80,.45);font-weight:700}
-.fwdsw{border-radius:99px;padding:8px 16px;font:inherit;font-size:.85rem;font-weight:800;cursor:pointer;border:1px solid rgba(255,93,93,.45);background:rgba(255,93,93,.12);color:#FF8A8A}
-.fwdsw.on{border-color:rgba(169,217,43,.55);background:rgba(169,217,43,.13);color:var(--lime)}
-.msgin{flex:1;letter-spacing:0;text-align:left;font-size:1rem;padding:11px 13px;width:100%}
-.idrow{display:grid;grid-template-columns:1fr 132px;gap:14px;margin-bottom:8px}
-@media(max-width:820px){.setgrid{grid-template-columns:1fr}}
-.setside h3{margin:0 0 6px;font-size:.95rem;letter-spacing:.14em;text-transform:uppercase}
-.flab{display:block;font-size:.68rem;letter-spacing:.16em;text-transform:uppercase;color:var(--mut);margin:14px 0 6px}
-.chk{display:flex;gap:8px;align-items:center;margin-top:16px;font-size:.95rem}
-.knobwrap{display:flex;gap:16px;align-items:center}
-.knob{--ang:135deg;width:104px;height:104px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#1B3263,#0A1836 70%);border:2px solid var(--line);position:relative;cursor:ns-resize;touch-action:none;box-shadow:0 8px 20px rgba(0,0,0,.45)}
-.knobpointer{position:absolute;inset:0;transform:rotate(var(--ang))}
-.knobpointer::before{content:"";position:absolute;left:50%;top:7px;width:4px;height:30px;margin-left:-2px;border-radius:2px;background:var(--lime);box-shadow:0 0 8px rgba(169,217,43,.8)}
-.knobcap{position:absolute;inset:34px;border-radius:50%;background:radial-gradient(circle at 40% 32%,#24457F,#0C1E42);border:1px solid var(--line)}
-.knobval{font-size:1.5rem;font-weight:800}
-.kbtns{display:flex;gap:6px;margin-top:6px}
-footer{color:var(--mut);font-size:.78rem;margin-top:18px;text-align:center}
-footer a{color:var(--cyan)}
-</style></head>
-<body><div class="wrap">
-<header class="top">
-<div class="mark">M</div>
-<div><h1>Multipass <span class="thin">Relay Station</span></h1>
-<div class="tag">Meshtastic Preset Bridge &middot; LilyGO T-LoRa Dual</div></div>
-<div class="protos"><span class="proto on" title="Running protocol"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="4,18 8,6 12,14 16,6 20,18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="4" cy="18" r="1.9" fill="currentColor"/><circle cx="8" cy="6" r="1.9" fill="currentColor"/><circle cx="12" cy="14" r="1.9" fill="currentColor"/><circle cx="16" cy="6" r="1.9" fill="currentColor"/><circle cx="20" cy="18" r="1.9" fill="currentColor"/></svg>MESHTASTIC</span><span class="proto off" title="Not running"><svg viewBox="0 0 24 24" aria-hidden="true"><g stroke="currentColor" stroke-width="1.6"><line x1="12" y1="12" x2="12" y2="4"/><line x1="12" y1="12" x2="19" y2="8"/><line x1="12" y1="12" x2="19" y2="16"/><line x1="12" y1="12" x2="12" y2="20"/><line x1="12" y1="12" x2="5" y2="16"/><line x1="12" y1="12" x2="5" y2="8"/></g><circle cx="12" cy="4" r="1.9" fill="currentColor"/><circle cx="19" cy="8" r="1.9" fill="currentColor"/><circle cx="19" cy="16" r="1.9" fill="currentColor"/><circle cx="12" cy="20" r="1.9" fill="currentColor"/><circle cx="5" cy="16" r="1.9" fill="currentColor"/><circle cx="5" cy="8" r="1.9" fill="currentColor"/><circle cx="12" cy="12" r="2.4" fill="currentColor"/></svg>MESHCORE</span></div>
-<div class="pills">
-<span class="pill on" id="fwdPill">Forwarding</span>
-<span class="pill" id="wifiPill">WiFi &mdash;</span> <span class="pill" id="mqttPill">MQTT &mdash;</span>
-<span class="pill">Uptime <b id="upV">&mdash;</b></span>
-<span class="pill">Heap <b id="heapV">&mdash;</b> <b id="heapP"></b></span>
-<span class="pill">Seen <b id="seenV">&mdash;</b></span>
-</div>
-</header>
-<div class="grid">
-<section class="card">
-<div class="cardhead"><h2 id="pn1">Radio 1</h2><span class="freq" id="pf1">&mdash;</span></div>
-<div class="kpis">
-<div class="kpi"><div class="num" id="rx1">&ndash;</div><div class="lab">Received</div></div>
-<div class="kpi"><div class="num lime" id="tx1">&ndash;</div><div class="lab">Transmitted</div></div>
-<div class="kpi"><div class="num cyan" id="br1">&ndash;</div><div class="lab">Bridged</div></div>
-<div class="kpi"><div class="num" id="nw1">&ndash;</div><div class="lab">New</div></div>
-<div class="kpi"><div class="num" id="dp1">&ndash;</div><div class="lab">Duplicates</div></div>
-</div>
-<div class="meter"><div class="row"><span class="name">Noise floor</span><span class="val" id="nf1">&mdash;</span></div><div class="bar"><i id="nfb1"></i></div></div>
-<div class="nfgraph"><canvas id="nfg1"></canvas><div class="nfbtns" id="nfbtns1"><span class="lab2">History</span><button data-h="1">1h</button><button data-h="6">6h</button><button data-h="12">12h</button><button data-h="24" class="on">24h</button></div></div>
-<div class="meter"><div class="row"><span class="name">Channel utilisation</span><span class="val" id="ut1">&mdash;</span></div><div class="bar"><i id="utb1"></i></div></div>
-<p class="last" id="lp1">Last packet: &mdash;</p>
-<p class="ex" id="ex1"></p>
-</section>
-<section class="card">
-<div class="cardhead"><h2 id="pn2">Radio 2</h2><span class="freq" id="pf2">&mdash;</span></div>
-<div class="kpis">
-<div class="kpi"><div class="num" id="rx2">&ndash;</div><div class="lab">Received</div></div>
-<div class="kpi"><div class="num lime" id="tx2">&ndash;</div><div class="lab">Transmitted</div></div>
-<div class="kpi"><div class="num cyan" id="br2">&ndash;</div><div class="lab">Bridged</div></div>
-<div class="kpi"><div class="num" id="nw2">&ndash;</div><div class="lab">New</div></div>
-<div class="kpi"><div class="num" id="dp2">&ndash;</div><div class="lab">Duplicates</div></div>
-</div>
-<div class="meter"><div class="row"><span class="name">Noise floor</span><span class="val" id="nf2">&mdash;</span></div><div class="bar"><i id="nfb2"></i></div></div>
-<div class="nfgraph"><canvas id="nfg2"></canvas><div class="nfbtns" id="nfbtns2"><span class="lab2">History</span><button data-h="1">1h</button><button data-h="6">6h</button><button data-h="12">12h</button><button data-h="24" class="on">24h</button></div></div>
-<div class="meter"><div class="row"><span class="name">Channel utilisation</span><span class="val" id="ut2">&mdash;</span></div><div class="bar"><i id="utb2"></i></div></div>
-<p class="last" id="lp2">Last packet: &mdash;</p>
-<p class="ex" id="ex2"></p>
-</section>
-<section class="card termcard">
-<div class="cardhead"><h2><span class="dot"></span>Live Traffic</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">DECODED CHANNEL MESSAGES</span><button id="chimbtn" class="btn ghost" style="padding:5px 12px;font-size:.78rem">CHIME: OFF</button></div>
-<div id="term"><div id="tlines"></div><div class="line"><span style="color:#2E9E57">multipass@tlora-dual:~$</span> <span class="cursor"></span></div></div>
-<div id="termgrip" title="Drag to resize the terminal"><span></span></div>
-</section>
-<section class="card">
-<div class="cardhead"><h2>Messaging</h2><span class="freq" id="msgAs" style="font-size:.78rem;letter-spacing:.16em">BROADCAST &middot; AS !DC47B6D9</span></div>
-<div id="msglock">
-<p class="ex">Unlock Settings below to send.</p>
-</div>
-<div id="msgview" style="display:none">
-<div style="display:flex;gap:10px;align-items:center">
-<input id="msgtxt" type="text" maxlength="200" placeholder="Type a message for the mesh&hellip;" class="pinbox msgin">
-</div>
-<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:12px">
-<span class="flab" style="margin:0">Send on</span>
-<label class="chk"><input type="radio" name="msgtgt" value="both" checked> Both</label>
-<label class="chk"><input type="radio" name="msgtgt" value="1"> <span id="msglab1">Radio 1</span></label>
-<label class="chk"><input type="radio" name="msgtgt" value="2"> <span id="msglab2">Radio 2</span></label>
-<button id="msgsend" class="btn lime">Send</button>
-<span id="msgstatus" class="ex"></span>
-</div>
-<p class="ex" style="margin-top:10px">Broadcast, default key. Max 200 chars.</p>
-</div>
-</section>
-<section class="card termcard">
-<div class="cardhead"><h2>Settings</h2><span class="freq" id="lockstate" style="font-size:.78rem;letter-spacing:.16em">LOCKED</span></div>
-<div id="lockview">
-<p class="ex" style="margin-bottom:12px">Stats are open on the LAN; changes need the code.</p>
-<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-<input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="&bull;&bull;&bull;&bull;" class="pinbox">
-<button id="unlockbtn" class="btn">Unlock settings</button>
-<span id="lockmsg" class="ex"></span>
-</div>
-</div>
-<div id="setview" style="display:none">
-<div class="fwdrow"><span>Forwarding</span><button type="button" id="fwdBtn" class="fwdsw on">&#9679; Forwarding ON</button></div>
-<div class="idrow">
-<div><label class="flab">Station long name</label><input id="lname" type="text" maxlength="39" class="pinbox msgin"></div>
-<div><label class="flab">Short name</label><input id="sname" type="text" maxlength="4" class="pinbox msgin"></div>
-</div>
-<p class="ex" style="margin:0 0 14px">Name other nodes see; announced hourly.</p>
-<div class="setgrid">
-<div class="setside">
-<h3 id="settitle1">Radio 1</h3>
-<label class="flab">Preset (channel)</label>
-<select id="sel1"></select>
-<p class="ex" id="pd1" style="margin-top:6px"></p>
-<label class="flab">TX power &mdash; the gain knob</label>
-<div class="knobwrap">
-<div class="knob" id="knob1"><div class="knobpointer"></div><div class="knobcap"></div></div>
-<div><div class="knobval" id="kv1">22 dBm</div>
-<div class="kbtns"><button class="sbtn" id="kminus1">&minus;</button><button class="sbtn" id="kplus1">+</button></div>
-<p class="ex" style="margin-top:6px">Drag or scroll. &minus;9 to +22 dBm.</p></div>
-</div>
-<label class="chk"><input type="checkbox" id="boost1"> RX boosted gain</label>
-</div>
-<div class="setside">
-<h3 id="settitle2">Radio 2</h3>
-<label class="flab">Preset (channel)</label>
-<select id="sel2"></select>
-<p class="ex" id="pd2" style="margin-top:6px"></p>
-<label class="flab">TX power &mdash; the gain knob</label>
-<div class="knobwrap">
-<div class="knob" id="knob2"><div class="knobpointer"></div><div class="knobcap"></div></div>
-<div><div class="knobval" id="kv2">22 dBm</div>
-<div class="kbtns"><button class="sbtn" id="kminus2">&minus;</button><button class="sbtn" id="kplus2">+</button></div>
-<p class="ex" style="margin-top:6px">Drag or scroll. &minus;9 to +22 dBm.</p></div>
-</div>
-<label class="chk"><input type="checkbox" id="boost2"> RX boosted gain</label>
-</div>
-</div>
-<div class="setside" style="margin-top:22px"><h3>MQTT</h3></div>
-<div class="setgrid">
-<div class="setside">
-<label class="chk"><input type="checkbox" id="mqha"> Home Assistant MQTT</label>
-<p class="ex">Stats for Home Assistant.</p>
-<div id="mqhafields"></div>
-</div>
-<div class="setside">
-<label class="chk"><input type="checkbox" id="mqmon"> Meshtastic MQTT (public map)</label>
-<p class="ex">Nodeinfo + map report. Blank lat/lon = no map report.</p>
-<label class="chk"><input type="checkbox" id="mqenc"> Encrypt packets</label>
-<label class="chk"><input type="checkbox" id="mqup"> Uplink heard packets</label>
-<div id="mqmfields"></div>
-</div>
-</div>
-<div style="margin-top:18px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-<label class="flab" style="margin:0">New code (optional)</label>
-<input id="newpin" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="4 digits" class="pinbox" style="letter-spacing:.2em">
-<button id="savebtn" class="btn lime">Save &amp; reboot</button>
-<button id="lockbtn" class="btn ghost">Lock</button>
-<span id="savemsg" class="ex"></span>
-</div>
-<p class="ex" style="margin-top:10px">Saves to NVS and reboots.</p>
-</div>
-</section>
-<section class="card termcard">
-<div class="cardhead"><h2>Firmware Update</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">OVER-THE-AIR</span></div>
-<div id="uplock"><p class="ex">Unlock Settings to update. Use the -app.bin file.</p></div>
-<div id="upview" style="display:none">
-<p class="ex" style="margin-bottom:10px">Running: <b id="upinfo">&mdash;</b></p>
-<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-<input id="upfile" type="file" accept=".bin" class="pinbox" style="letter-spacing:0">
-<button id="upbtn" class="btn lime">Upload &amp; reboot</button>
-<span id="upmsg" class="ex"></span>
-</div>
-<div class="bar" style="margin-top:12px;display:none" id="upbarwrap"><i id="upbar"></i></div>
-<p class="ex" style="margin-top:10px">Verified first &mdash; a bad upload changes nothing.</p>
-<div style="margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap" id="revrow">
-<button id="revbtn" class="btn ghost">Revert to the other slot</button>
-<span id="revmsg" class="ex"></span>
-</div>
-<div style="margin-top:14px;border-top:1px solid #24457F;padding-top:12px">
-<p class="ex" style="margin-bottom:10px">Protocol switch: <b id="swinfo">&mdash;</b></p>
-<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-<button id="swbtn" class="btn lime">Switch</button>
-<span id="swmsg" class="ex"></span>
-</div>
-<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-<p class="ex" style="margin-top:10px">Other firmware lives in the other slot. <a href="/flash" style="color:var(--cyan)">Flash directly</a> (unlock first).</p>
-</div>
-</div>
-</section>
-</div>
-<section class="card">
-<div class="cardhead"><h2>Marketplace</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">MESHTOYS</span></div>
-<div id="mplock"><p class="ex">Unlock Settings to browse MeshToys.</p></div>
-<div id="mpview" style="display:none">
-<p class="ex" id="mpinfo">Catalog not loaded yet.</p>
-<div id="mptoys"></div>
-<div class="row" style="margin-top:10px"><button id="mprefresh" class="btn">Refresh catalog</button><span id="mpmsg" class="ex"></span></div>
-<div id="mpbarwrap" style="display:none;height:8px;background:var(--line);border-radius:4px;margin-top:8px"><div id="mpbar" style="height:100%;width:0%;background:var(--lime);border-radius:4px"></div></div>
-</div>
-</section>
-<footer>Stats open on the LAN &middot; settings code-protected &middot; firmware rev <span id="revV">&mdash;</span> &middot; JSON at <a href="/json">/json</a> &middot; Designed by Chad Ringström 2026</footer>
-</div>
-<script>
-const $=function(id){return document.getElementById(id)};
+static const char kPage[] PROGMEM = R"MPAGE(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Multipass Relay Station</title><style>:root{--card:#0A1836;--card2:#0D2050;--line:#1E3A6E;--txt:#EDF2FF;--mut:#93A5CC;--lime:#A9D92B;--cyan:#2BB7C6;--term:#020B06;--phos:#46FF7A}*{box-sizing:border-box}body{margin:0;font-family:system-ui,'Segoe UI',Roboto,sans-serif;color:var(--txt);background:linear-gradient(155deg,#04081A 0%,#071227 52%,#0A1E46 100%);min-height:100vh}body::before{content:"";position:fixed;inset:0;background-image:linear-gradient(rgba(90,130,220,.06) 1px,transparent 1px),linear-gradient(90deg,rgba(90,130,220,.06) 1px,transparent 1px);background-size:44px 44px;pointer-events:none}body::after{content:"";position:fixed;inset:0;background:radial-gradient(900px 480px at 88% -8%,rgba(38,90,200,.35),transparent 60%);pointer-events:none}.wrap{position:relative;max-width:1180px;margin:0 auto;padding:28px 18px 40px}header.top{display:flex;flex-wrap:wrap;align-items:flex-end;gap:14px 26px;margin-bottom:18px}.mark{width:46px;height:46px;border-radius:12px;background:linear-gradient(140deg,var(--lime),#6FA316);display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:900;color:#0A1402;box-shadow:0 6px 22px rgba(169,217,43,.35)}h1{font-size:1.65rem;margin:0;line-height:1.1;font-weight:800}h1 .thin{color:var(--lime)}.tag{color:var(--cyan);font-size:.72rem;letter-spacing:.32em;text-transform:uppercase;margin-top:5px;font-weight:600}.pills{display:flex;flex-wrap:wrap;gap:8px;margin-left:auto;flex-basis:100%;justify-content:flex-end}.protos{display:flex;gap:10px;margin-left:auto;align-self:center}.proto{font-size:.8rem;font-weight:800;letter-spacing:.18em;padding:8px 16px;border-radius:999px;border:1px solid var(--line);white-space:nowrap}.proto.on{color:var(--lime);border-color:var(--lime);text-shadow:0 0 9px rgba(169,217,43,.95),0 0 26px rgba(169,217,43,.55);box-shadow:0 0 16px rgba(169,217,43,.35),inset 0 0 10px rgba(169,217,43,.14)}.proto.off{color:var(--mut);opacity:.42}.proto svg{width:14px;height:14px;vertical-align:-2px;margin-right:7px}.proto.on svg{filter:drop-shadow(0 0 4px rgba(169,217,43,.9))}.pill{background:rgba(13,32,80,.65);border:1px solid var(--line);border-radius:99px;padding:7px 13px;font-size:.8rem;color:var(--mut);white-space:nowrap}.pill b{color:var(--txt);font-weight:700}.pill.on{border-color:rgba(169,217,43,.55);color:var(--lime);font-weight:700}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}@media(max-width:820px){.grid{grid-template-columns:1fr}}.card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);border-radius:16px;padding:20px 22px;box-shadow:0 12px 32px rgba(0,0,0,.35)}.cardhead{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin-bottom:14px}.cardhead h2{margin:0;font-size:1.02rem;letter-spacing:.22em;text-transform:uppercase;color:#fff}.freq{margin-left:auto;color:var(--cyan);font-weight:700;font-size:1.05rem}.kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:6px 0 16px}@media(max-width:520px){.kpis{grid-template-columns:repeat(3,1fr)}}.kpi{background:rgba(4,10,28,.55);border:1px solid rgba(30,58,110,.7);border-radius:12px;padding:10px 6px 8px;text-align:center}.num{font-size:2.1rem;font-weight:800;line-height:1.05;color:#fff;font-variant-numeric:tabular-nums}.num.lime{color:var(--lime)}.num.cyan{color:var(--cyan)}.lab{font-size:.62rem;letter-spacing:.16em;text-transform:uppercase;color:var(--mut);margin-top:3px}.meter{margin:10px 0}.meter .row{display:flex;justify-content:space-between;align-items:baseline}.meter .name{font-size:.7rem;letter-spacing:.18em;text-transform:uppercase;color:var(--mut)}.meter .val{font-size:1.25rem;font-weight:800}.bar{height:9px;background:#050D24;border:1px solid var(--line);border-radius:99px;margin-top:5px;overflow:hidden}.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--cyan),var(--lime));border-radius:99px;transition:width .6s}.last{font-size:.92rem;margin:14px 0 4px}.ex{font-size:.78rem;color:var(--mut);margin:0}.termcard{grid-column:1/-1}.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--lime);box-shadow:0 0 10px var(--lime);margin-right:9px;animation:pulse 2s infinite}@keyframes pulse{50%{opacity:.35}}#term{background:var(--term);border:1px solid #14532D;border-radius:12px;padding:14px 16px;height:330px;overflow-y:auto;font-family:ui-monospace,'Cascadia Mono',Menlo,Consolas,monospace;font-size:.93rem;line-height:1.55;color:var(--phos);text-shadow:0 0 7px rgba(70,255,122,.4);box-shadow:inset 0 0 60px rgba(0,0,0,.75);background-image:repeating-linear-gradient(0deg,rgba(255,255,255,.025) 0 1px,transparent 1px 3px)}#term .line{white-space:pre-wrap;word-break:break-word}#termgrip{height:16px;display:flex;align-items:center;justify-content:center;cursor:ns-resize;touch-action:none}#termgrip span{display:block;width:52px;height:5px;border-radius:3px;background:#14532D}#termgrip:hover span{background:var(--lime)}.nfgraph{margin-top:10px}.nfgraph canvas{width:100%;height:64px;display:block;background:rgba(2,6,17,.55);border:1px solid rgba(143,163,200,.25);border-radius:8px}.nfbtns{display:flex;gap:6px;margin-top:6px;align-items:center}.nfbtns .lab2{font-size:.72rem;letter-spacing:.14em;color:#8FA3C8;text-transform:uppercase;margin-right:2px}.nfbtns button{background:transparent;border:1px solid rgba(143,163,200,.35);color:#8FA3C8;border-radius:20px;padding:2px 10px;font-size:.74rem;cursor:pointer}.nfbtns button.on{background:var(--lime);color:#0A1428;border-color:var(--lime);font-weight:700}#upfile{min-width:320px;flex:1 1 auto;max-width:560px}#term .dimline{color:#2E9E57;text-shadow:none}#term a.maplink{color:#57B6FF;text-decoration:underline;text-underline-offset:3px;cursor:pointer;text-shadow:0 0 7px rgba(87,182,255,.45)}#term a.maplink:hover{color:#9AD4FF}.cursor{display:inline-block;width:9px;height:1.02em;background:var(--phos);vertical-align:text-bottom;animation:blink 1.06s steps(1) infinite;box-shadow:0 0 8px rgba(70,255,122,.6)}@keyframes blink{50%{opacity:0}}select{background:#050D24;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:9px 11px;font-size:1rem;width:100%}.pinbox{background:#050D24;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:9px 11px;width:140px;text-align:center;letter-spacing:.4em;font-size:1.15rem}.btn{background:#12295C;color:var(--txt);border:1px solid var(--line);border-radius:9px;padding:10px 16px;font-size:.95rem;cursor:pointer}.btn.lime{background:linear-gradient(140deg,var(--lime),#7FB01B);color:#0A1402;font-weight:800;border:none}.btn.ghost{background:transparent}.sbtn{width:34px;height:34px;border-radius:8px;background:#12295C;color:var(--txt);border:1px solid var(--line);font-size:1.1rem;cursor:pointer}.setgrid{display:grid;grid-template-columns:1fr 1fr;gap:22px}.fwdrow{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;padding:11px 13px;border:1px solid var(--line);border-radius:12px;background:rgba(13,32,80,.45);font-weight:700}.fwdsw{border-radius:99px;padding:8px 16px;font:inherit;font-size:.85rem;font-weight:800;cursor:pointer;border:1px solid rgba(255,93,93,.45);background:rgba(255,93,93,.12);color:#FF8A8A}.fwdsw.on{border-color:rgba(169,217,43,.55);background:rgba(169,217,43,.13);color:var(--lime)}.msgin{flex:1;letter-spacing:0;text-align:left;font-size:1rem;padding:11px 13px;width:100%}.idrow{display:grid;grid-template-columns:1fr 132px;gap:14px;margin-bottom:8px}@media(max-width:820px){.setgrid{grid-template-columns:1fr}}.setside h3{margin:0 0 6px;font-size:.95rem;letter-spacing:.14em;text-transform:uppercase}.flab{display:block;font-size:.68rem;letter-spacing:.16em;text-transform:uppercase;color:var(--mut);margin:14px 0 6px}.chk{display:flex;gap:8px;align-items:center;margin-top:16px;font-size:.95rem}.knobwrap{display:flex;gap:16px;align-items:center}.knob{--ang:135deg;width:104px;height:104px;border-radius:50%;background:radial-gradient(circle at 35% 30%,#1B3263,#0A1836 70%);border:2px solid var(--line);position:relative;cursor:ns-resize;touch-action:none;box-shadow:0 8px 20px rgba(0,0,0,.45)}.knobpointer{position:absolute;inset:0;transform:rotate(var(--ang))}.knobpointer::before{content:"";position:absolute;left:50%;top:7px;width:4px;height:30px;margin-left:-2px;border-radius:2px;background:var(--lime);box-shadow:0 0 8px rgba(169,217,43,.8)}.knobcap{position:absolute;inset:34px;border-radius:50%;background:radial-gradient(circle at 40% 32%,#24457F,#0C1E42);border:1px solid var(--line)}.knobval{font-size:1.5rem;font-weight:800}.kbtns{display:flex;gap:6px;margin-top:6px}footer{color:var(--mut);font-size:.78rem;margin-top:18px;text-align:center}footer a{color:var(--cyan)}</style></head><body><div class="wrap"><header class="top"><div class="mark">M</div><div><h1>Multipass <span class="thin">Relay Station</span></h1><div class="tag">Meshtastic Bridge · T-LoRa Dual</div></div><div class="protos"><span class="proto on"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="4,18 8,6 12,14 16,6 20,18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="4" cy="18" r="1.9" fill="currentColor"/><circle cx="8" cy="6" r="1.9" fill="currentColor"/><circle cx="12" cy="14" r="1.9" fill="currentColor"/><circle cx="16" cy="6" r="1.9" fill="currentColor"/><circle cx="20" cy="18" r="1.9" fill="currentColor"/></svg>MESHTASTIC</span><span class="proto off"><svg viewBox="0 0 24 24" aria-hidden="true"><g stroke="currentColor" stroke-width="1.6"><line x1="12" y1="12" x2="12" y2="4"/><line x1="12" y1="12" x2="19" y2="8"/><line x1="12" y1="12" x2="19" y2="16"/><line x1="12" y1="12" x2="12" y2="20"/><line x1="12" y1="12" x2="5" y2="16"/><line x1="12" y1="12" x2="5" y2="8"/></g><circle cx="12" cy="4" r="1.9" fill="currentColor"/><circle cx="19" cy="8" r="1.9" fill="currentColor"/><circle cx="19" cy="16" r="1.9" fill="currentColor"/><circle cx="12" cy="20" r="1.9" fill="currentColor"/><circle cx="5" cy="16" r="1.9" fill="currentColor"/><circle cx="5" cy="8" r="1.9" fill="currentColor"/><circle cx="12" cy="12" r="2.4" fill="currentColor"/></svg>MESHCORE</span></div><div class="pills"><span class="pill on" id="fwdPill">Forwarding</span><span class="pill" id="wifiPill">WiFi —</span> <span class="pill" id="mqttPill">MQTT —</span><span class="pill">Uptime <b id="upV">—</b></span><span class="pill">Heap <b id="heapV">—</b> <b id="heapP"></b></span><span class="pill">Seen <b id="seenV">—</b></span></div></header><div class="grid"><section class="card"><div class="cardhead"><h2 id="pn1">Radio 1</h2><span class="freq" id="pf1">—</span></div><div class="kpis"><div class="kpi"><div class="num" id="rx1">–</div><div class="lab">RX</div></div><div class="kpi"><div class="num lime" id="tx1">–</div><div class="lab">TX</div></div><div class="kpi"><div class="num cyan" id="br1">–</div><div class="lab">Bridge</div></div><div class="kpi"><div class="num" id="nw1">–</div><div class="lab">New</div></div><div class="kpi"><div class="num" id="dp1">–</div><div class="lab">Dupes</div></div></div><div class="meter"><div class="row"><span class="name">Noise floor</span><span class="val" id="nf1">—</span></div><div class="bar"><i id="nfb1"></i></div></div><div class="nfgraph"><canvas id="nfg1"></canvas><div class="nfbtns" id="nfbtns1"><span class="lab2">History</span><button data-h="1">1h</button><button data-h="6">6h</button><button data-h="12">12h</button><button data-h="24" class="on">24h</button></div></div><div class="meter"><div class="row"><span class="name">Channel util.</span><span class="val" id="ut1">—</span></div><div class="bar"><i id="utb1"></i></div></div><p class="last" id="lp1">Last: —</p><p class="ex" id="ex1"></p></section><section class="card"><div class="cardhead"><h2 id="pn2">Radio 2</h2><span class="freq" id="pf2">—</span></div><div class="kpis"><div class="kpi"><div class="num" id="rx2">–</div><div class="lab">RX</div></div><div class="kpi"><div class="num lime" id="tx2">–</div><div class="lab">TX</div></div><div class="kpi"><div class="num cyan" id="br2">–</div><div class="lab">Bridge</div></div><div class="kpi"><div class="num" id="nw2">–</div><div class="lab">New</div></div><div class="kpi"><div class="num" id="dp2">–</div><div class="lab">Dupes</div></div></div><div class="meter"><div class="row"><span class="name">Noise floor</span><span class="val" id="nf2">—</span></div><div class="bar"><i id="nfb2"></i></div></div><div class="nfgraph"><canvas id="nfg2"></canvas><div class="nfbtns" id="nfbtns2"><span class="lab2">History</span><button data-h="1">1h</button><button data-h="6">6h</button><button data-h="12">12h</button><button data-h="24" class="on">24h</button></div></div><div class="meter"><div class="row"><span class="name">Channel util.</span><span class="val" id="ut2">—</span></div><div class="bar"><i id="utb2"></i></div></div><p class="last" id="lp2">Last: —</p><p class="ex" id="ex2"></p></section><section class="card termcard"><div class="cardhead"><h2><span class="dot"></span>Live Traffic</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">DECODED MESSAGES</span><button id="chimbtn" class="btn ghost" style="padding:5px 12px;font-size:.78rem">CHIME: OFF</button></div><div id="term"><div id="tlines"></div><div class="line"><span style="color:#2E9E57">multipass@tlora-dual:~$</span> <span class="cursor"></span></div></div><div id="termgrip" title="Drag to resize"><span></span></div></section><section class="card"><div class="cardhead"><h2>Messaging</h2><span class="freq" id="msgAs" style="font-size:.78rem;letter-spacing:.16em">BROADCAST</span></div><div id="msglock"><p class="ex">Unlock Settings to send.</p></div><div id="msgview" style="display:none"><div style="display:flex;gap:10px;align-items:center"><input id="msgtxt" type="text" maxlength="200" placeholder="Message for the mesh…" class="pinbox msgin"></div><div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:12px"><span class="flab" style="margin:0">Send on</span><label class="chk"><input type="radio" name="msgtgt" value="both" checked> Both</label><label class="chk"><input type="radio" name="msgtgt" value="1"> <span id="msglab1">Radio 1</span></label><label class="chk"><input type="radio" name="msgtgt" value="2"> <span id="msglab2">Radio 2</span></label><button id="msgsend" class="btn lime">Send</button><span id="msgstatus" class="ex"></span></div><p class="ex" style="margin-top:10px">Default key · max 200 chars.</p></div></section><section class="card termcard"><div class="cardhead"><h2>Settings</h2><span class="freq" id="lockstate" style="font-size:.78rem;letter-spacing:.16em">LOCKED</span></div><div id="lockview"><p class="ex" style="margin-bottom:12px">Stats open; changes need the code.</p><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><input id="pin" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="••••" class="pinbox"><button id="unlockbtn" class="btn">Unlock</button><span id="lockmsg" class="ex"></span></div></div><div id="setview" style="display:none"><div class="fwdrow"><span>Forwarding</span><button type="button" id="fwdBtn" class="fwdsw on">● Forwarding ON</button></div><div class="idrow"><div><label class="flab">Long name</label><input id="lname" type="text" maxlength="39" class="pinbox msgin"></div><div><label class="flab">Short name</label><input id="sname" type="text" maxlength="4" class="pinbox msgin"></div></div><p class="ex" style="margin:0 0 14px">Seen by other nodes; hourly.</p><div class="setgrid"><div class="setside"><h3 id="settitle1">Radio 1</h3><label class="flab">Preset</label><select id="sel1"></select><p class="ex" id="pd1" style="margin-top:6px"></p><label class="flab">TX power (gain)</label><div class="knobwrap"><div class="knob" id="knob1"><div class="knobpointer"></div><div class="knobcap"></div></div><div><div class="knobval" id="kv1">22 dBm</div><div class="kbtns"><button class="sbtn" id="kminus1">−</button><button class="sbtn" id="kplus1">+</button></div><p class="ex" style="margin-top:6px">−9 to +22 dBm.</p></div></div><label class="chk"><input type="checkbox" id="boost1"> RX boosted gain</label></div><div class="setside"><h3 id="settitle2">Radio 2</h3><label class="flab">Preset</label><select id="sel2"></select><p class="ex" id="pd2" style="margin-top:6px"></p><label class="flab">TX power (gain)</label><div class="knobwrap"><div class="knob" id="knob2"><div class="knobpointer"></div><div class="knobcap"></div></div><div><div class="knobval" id="kv2">22 dBm</div><div class="kbtns"><button class="sbtn" id="kminus2">−</button><button class="sbtn" id="kplus2">+</button></div><p class="ex" style="margin-top:6px">−9 to +22 dBm.</p></div></div><label class="chk"><input type="checkbox" id="boost2"> RX boosted gain</label></div></div><div class="setside" style="margin-top:22px"><h3>MQTT</h3></div><div class="setgrid"><div class="setside"><label class="chk"><input type="checkbox" id="mqha"> HA MQTT</label><p class="ex">HA stats.</p><div id="mqhafields"></div></div><div class="setside"><label class="chk"><input type="checkbox" id="mqmon"> Meshtastic MQTT (map)</label><p class="ex">Nodeinfo/map. Blank lat/lon = no map.</p><label class="chk"><input type="checkbox" id="mqenc"> Encrypt packets</label><label class="chk"><input type="checkbox" id="mqup"> Uplink packets</label><div id="mqmfields"></div></div></div><div style="margin-top:18px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><label class="flab" style="margin:0">New code</label><input id="newpin" type="password" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="4 digits" class="pinbox" style="letter-spacing:.2em"><button id="savebtn" class="btn lime">Save &amp; reboot</button><button id="lockbtn" class="btn ghost">Lock</button><span id="savemsg" class="ex"></span></div><p class="ex" style="margin-top:10px">Saves + reboots.</p></div></section><section class="card termcard"><div class="cardhead"><h2>Firmware</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">OVER-THE-AIR</span></div><div id="uplock"><p class="ex">Unlock to update (-app.bin).</p></div><div id="upview" style="display:none"><p class="ex" style="margin-bottom:10px">Running: <b id="upinfo">—</b></p><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><input id="upfile" type="file" accept=".bin" class="pinbox" style="letter-spacing:0"><button id="upbtn" class="btn lime">Upload &amp; reboot</button><span id="upmsg" class="ex"></span></div><div class="bar" style="margin-top:12px;display:none" id="upbarwrap"><i id="upbar"></i></div><p class="ex" style="margin-top:10px">Bad uploads change nothing.</p><div style="margin-top:8px;display:flex;gap:10px;align-items:center;flex-wrap:wrap" id="revrow"><button id="revbtn" class="btn ghost">Revert to other slot</button><span id="revmsg" class="ex"></span></div><div style="margin-top:14px;border-top:1px solid #24457F;padding-top:12px"><p class="ex" style="margin-bottom:10px">Switch: <b id="swinfo">—</b></p><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button id="swbtn" class="btn lime">Switch</button><span id="swmsg" class="ex"></span></div><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><p class="ex" style="margin-top:10px">Other firmware: other slot. <a href="/flash" style="color:var(--cyan)">Flash directly</a> (unlock first).</p></div></div></section></div><section class="card"><div class="cardhead"><h2>Marketplace</h2><span class="freq" style="font-size:.78rem;letter-spacing:.16em">MESHTOYS</span></div><div id="mplock"><p class="ex">Unlock to browse MeshToys.</p></div><div id="mpview" style="display:none"><p class="ex" id="mpinfo">Catalog not loaded.</p><div id="mptoys"></div><div class="row" style="margin-top:10px"><button id="mprefresh" class="btn">Refresh</button><span id="mpmsg" class="ex"></span></div><div id="mpbarwrap" style="display:none;height:8px;background:var(--line);border-radius:4px;margin-top:8px"><div id="mpbar" style="height:100%;width:0%;background:var(--lime);border-radius:4px"></div></div></div></section><footer>rev <span id="revV">—</span> · <a href="/json">/json</a> · Designed by Chad Ringström 2026</footer></div>
+<script>const $=function(id){return document.getElementById(id)};
 function clamp(v,a,b){return v<a?a:(v>b?b:v)}
 function setRadio(n,r){
-  $('pn'+n).textContent='Radio '+n+' \u2014 '+r.preset;
-  $('pf'+n).textContent=r.freqMHz.toFixed(3)+' MHz';
-  $('rx'+n).textContent=r.rx; $('tx'+n).textContent=r.tx; $('br'+n).textContent=r.bridgeTx;
-  $('nw'+n).textContent=r.new; $('dp'+n).textContent=r.dup;
-  if(r.noiseFloorDbm){ $('nf'+n).textContent=r.noiseFloorDbm.toFixed(1)+' dBm'; $('nfb'+n).style.width=clamp((r.noiseFloorDbm+120)/40*100,0,100)+'%'; }
-  $('ut'+n).textContent=r.utilPercent.toFixed(1)+'%'; $('utb'+n).style.width=clamp(r.utilPercent/25*100,0,100)+'%';
-  const lp=r.lastPacket;
-  $('lp'+n).textContent=lp?('Last packet \u2014 from '+lp.from+' \u00B7 id '+lp.id+' \u00B7 hop '+lp.hop+' \u00B7 '+lp.len+' B \u00B7 RSSI '+lp.rssi.toFixed(1)+' dBm \u00B7 SNR '+lp.snr.toFixed(2)+' \u00B7 '+lp.ageSec+' s ago'):'Last packet: none yet';
-  $('ex'+n).textContent='Valid '+r.valid+' \u00B7 Suppressed '+r.txSuppressed+' \u00B7 Busy '+r.txBusy+' \u00B7 Guard drops '+r.guardDrops+' \u00B7 Hop-0 ignored '+r.hop0;
+$('pn'+n).textContent='Radio '+n+' — '+r.preset;
+$('pf'+n).textContent=r.freqMHz.toFixed(3)+' MHz';
+$('rx'+n).textContent=r.rx; $('tx'+n).textContent=r.tx; $('br'+n).textContent=r.bridgeTx;
+$('nw'+n).textContent=r.new; $('dp'+n).textContent=r.dup;
+if(r.noiseFloorDbm){ $('nf'+n).textContent=r.noiseFloorDbm.toFixed(1)+' dBm'; $('nfb'+n).style.width=clamp((r.noiseFloorDbm+120)/40*100,0,100)+'%'; }
+$('ut'+n).textContent=r.utilPercent.toFixed(1)+'%'; $('utb'+n).style.width=clamp(r.utilPercent/25*100,0,100)+'%';
+const lp=r.lastPacket;
+$('lp'+n).textContent=lp?('Last — from '+lp.from+' · id '+lp.id+' · hop '+lp.hop+' · '+lp.len+' B · RSSI '+lp.rssi.toFixed(1)+' dBm · SNR '+lp.snr.toFixed(2)+' · '+lp.ageSec+' s ago'):'Last: none yet';
+$('ex'+n).textContent='Valid '+r.valid+' · Suppr. '+r.txSuppressed+' · Busy '+r.txBusy+' · Guard '+r.guardDrops+' · Hop0 '+r.hop0;
 }
 let upBase=null, upBaseAt=0;
 function fmtUp(s){ const d=Math.floor(s/86400); const p=function(n){ return String(n).padStart(2,'0'); }; return d+'d '+p(Math.floor(s%86400/3600))+':'+p(Math.floor(s%3600/60))+':'+p(s%60); }
 setInterval(function(){ if(upBase===null) return; $('upV').textContent=fmtUp(upBase+Math.floor((Date.now()-upBaseAt)/1000)); },1000);
 async function stats(){
-  try{
-    const j=await (await fetch('/json')).json();
-    const fp=$('fwdPill');
-    if(j.forwarding){ fp.textContent='\u25CF Forwarding ON'; fp.className='pill on'; }
-    else{ fp.textContent='\u25CF Forwarding OFF'; fp.className='pill'; }
-    const fb=$('fwdBtn');
-    if(j.forwarding){ fb.textContent='\u25CF Forwarding ON'; fb.className='fwdsw on'; }
-    else{ fb.textContent='\u25CF Forwarding OFF'; fb.className='fwdsw'; }
-    $('wifiPill').textContent=(j.wifi&&j.wifi.ssid)?('WiFi '+j.wifi.ssid+' \u00B7 '+j.wifi.ip+' \u00B7 '+j.wifi.rssi+' dBm'):'WiFi not connected';
-    var mq=$('mqttPill'); if(j.mqtt){ if(!j.mqtt.broker){ mq.textContent='MQTT not set'; mq.className='pill'; mq.style.color=''; } else if(j.mqtt.connected){ mq.textContent='MQTT connected'; mq.className='pill on'; mq.style.color=''; } else { mq.textContent='MQTT offline'; mq.className='pill'; mq.style.color='#e8a33d'; } }
-    if(typeof j.uptimeSec==='number'){ upBase=j.uptimeSec; upBaseAt=Date.now(); $('upV').textContent=fmtUp(upBase); }
-    else $('upV').textContent=j.uptime;
-    $('heapV').textContent=Math.round(j.freeHeap/1024)+' KB';
-    if(j.heapTotal){ const pc=Math.round(j.freeHeap/j.heapTotal*100); const hp=$('heapP'); hp.textContent='('+pc+'% free)'; hp.style.color=pc>=40?'#A9D92B':(pc>=20?'#FFB02E':'#FF6B6B'); }
-    $('seenV').textContent=j.seenTable+'/256 \u00B7 Q '+j.txQueue+'/6';
-    $('revV').textContent=j.rev;
-    setRadio(1,j.radio1); setRadio(2,j.radio2); applySettings(j);
-  }catch(e){}
+try{
+const j=await (await fetch('/json')).json();
+const fp=$('fwdPill');
+if(j.forwarding){ fp.textContent='● Forwarding ON'; fp.className='pill on'; }
+else{ fp.textContent='● Forwarding OFF'; fp.className='pill'; }
+const fb=$('fwdBtn');
+if(j.forwarding){ fb.textContent='● Forwarding ON'; fb.className='fwdsw on'; }
+else{ fb.textContent='● Forwarding OFF'; fb.className='fwdsw'; }
+$('wifiPill').textContent=(j.wifi&&j.wifi.ssid)?('WiFi '+j.wifi.ssid+' · '+j.wifi.ip+' · '+j.wifi.rssi+' dBm'):'WiFi offline';
+var mq=$('mqttPill'); if(j.mqtt){ if(!j.mqtt.broker){ mq.textContent='MQTT not set'; mq.className='pill'; mq.style.color=''; } else if(j.mqtt.connected){ mq.textContent='MQTT up'; mq.className='pill on'; mq.style.color=''; } else { mq.textContent='MQTT offline'; mq.className='pill'; mq.style.color='#e8a33d'; } }
+if(typeof j.uptimeSec==='number'){ upBase=j.uptimeSec; upBaseAt=Date.now(); $('upV').textContent=fmtUp(upBase); }
+else $('upV').textContent=j.uptime;
+$('heapV').textContent=Math.round(j.freeHeap/1024)+' KB';
+if(j.heapTotal){ const pc=Math.round(j.freeHeap/j.heapTotal*100); const hp=$('heapP'); hp.textContent='('+pc+'% free)'; hp.style.color=pc>=40?'#A9D92B':(pc>=20?'#FFB02E':'#FF6B6B'); }
+$('seenV').textContent=j.seenTable+'/256 · Q '+j.txQueue+'/6';
+$('revV').textContent=j.rev;
+setRadio(1,j.radio1); setRadio(2,j.radio2); applySettings(j);
+}catch(e){}
 }
 function renderLine(s){
-  const d=document.createElement('div'); d.className='line';
-  const m=s.match(/position (-?\d+\.\d+), (-?\d+\.\d+)/);
-  if(!m){ d.textContent=s; return d; }
-  const a=document.createElement('a');
-  a.className='maplink'; a.target='_blank'; a.rel='noopener';
-  a.href='https://www.google.com/maps/search/?api=1&query='+m[1]+','+m[2];
-  a.textContent=m[1]+', '+m[2];
-  a.title='Open in Google Maps';
-  d.appendChild(document.createTextNode(s.slice(0,m.index)+'position '));
-  d.appendChild(a);
-  d.appendChild(document.createTextNode(s.slice(m.index+m[0].length)));
-  return d;
+const d=document.createElement('div'); d.className='line';
+const m=s.match(/position (-?\d+\.\d+), (-?\d+\.\d+)/);
+if(!m){ d.textContent=s; return d; }
+const a=document.createElement('a');
+a.className='maplink'; a.target='_blank'; a.rel='noopener';
+a.href='https://www.google.com/maps/search/?api=1&query='+m[1]+','+m[2];
+a.textContent=m[1]+', '+m[2];
+a.title='Google Maps';
+d.appendChild(document.createTextNode(s.slice(0,m.index)+'position '));
+d.appendChild(a);
+d.appendChild(document.createTextNode(s.slice(m.index+m[0].length)));
+return d;
 }
 let lastLog=null;
 async function traffic(){
-  try{
-    const t=await (await fetch('/log')).text();
-    if(t===lastLog) return; lastLog=t;
-    const box=$('tlines'); box.innerHTML='';
-    const lines=t.split('\n').filter(function(x){return x.length>0});
-    if(prevLines!==null && chimeOn){ let fresh=[];
-      if(lines.length>prevLines.length) fresh=lines.slice(prevLines.length);
-      else if(lines.length&&prevLines.length&&lines[lines.length-1]!==prevLines[prevLines.length-1]) fresh=[lines[lines.length-1]];
-      if(fresh.some(function(s){ return s.indexOf(' You -> ')<0; })) ding(); }
-    prevLines=lines;
-    if(!lines.length){ const d=document.createElement('div'); d.className='line dimline'; d.textContent='\u2026 listening \u2014 decoded traffic will appear here \u2026'; box.appendChild(d); }
-    lines.forEach(function(s){ box.appendChild(renderLine(s)); });
-    const term=$('term'); term.scrollTop=term.scrollHeight;
-  }catch(e){}
+try{
+const t=await (await fetch('/log')).text();
+if(t===lastLog) return; lastLog=t;
+const box=$('tlines'); box.innerHTML='';
+const lines=t.split('\n').filter(function(x){return x.length>0});
+if(prevLines!==null && chimeOn){ let fresh=[];
+if(lines.length>prevLines.length) fresh=lines.slice(prevLines.length);
+else if(lines.length&&prevLines.length&&lines[lines.length-1]!==prevLines[prevLines.length-1]) fresh=[lines[lines.length-1]];
+if(fresh.some(function(s){ return s.indexOf(' You -> ')<0; })) ding(); }
+prevLines=lines;
+if(!lines.length){ const d=document.createElement('div'); d.className='line dimline'; d.textContent='… listening …'; box.appendChild(d); }
+lines.forEach(function(s){ box.appendChild(renderLine(s)); });
+const term=$('term'); term.scrollTop=term.scrollHeight;
+}catch(e){}
 }
-
 let presets=[], setSig='';
 const knobVal={1:22,2:22};
 function knobDraw(n){ const v=knobVal[n]; const ang=-135+(v+9)/31*270; $('knob'+n).style.setProperty('--ang',ang+'deg'); $('kv'+n).textContent=v+' dBm'; }
 function knobSet(n,v){ knobVal[n]=Math.max(-9,Math.min(22,Math.round(v))); knobDraw(n); }
 function knobWire(n){ const el=$('knob'+n); let dragY=null,dragV=0;
-  el.addEventListener('pointerdown',function(e){ dragY=e.clientY; dragV=knobVal[n]; el.setPointerCapture(e.pointerId); });
-  el.addEventListener('pointermove',function(e){ if(dragY===null) return; knobSet(n,dragV+(dragY-e.clientY)/3); });
-  el.addEventListener('pointerup',function(){ dragY=null; });
-  el.addEventListener('wheel',function(e){ e.preventDefault(); knobSet(n,knobVal[n]+(e.deltaY<0?1:-1)); },{passive:false});
-  $('kminus'+n).onclick=function(){ knobSet(n,knobVal[n]-1); };
-  $('kplus'+n).onclick=function(){ knobSet(n,knobVal[n]+1); };
+el.addEventListener('pointerdown',function(e){ dragY=e.clientY; dragV=knobVal[n]; el.setPointerCapture(e.pointerId); });
+el.addEventListener('pointermove',function(e){ if(dragY===null) return; knobSet(n,dragV+(dragY-e.clientY)/3); });
+el.addEventListener('pointerup',function(){ dragY=null; });
+el.addEventListener('wheel',function(e){ e.preventDefault(); knobSet(n,knobVal[n]+(e.deltaY<0?1:-1)); },{passive:false});
+$('kminus'+n).onclick=function(){ knobSet(n,knobVal[n]-1); };
+$('kplus'+n).onclick=function(){ knobSet(n,knobVal[n]+1); };
 }
-function presetDetails(n){ const p=presets[Number($('sel'+n).value)]; if(p) $('pd'+n).textContent=p.freqMHz.toFixed(3)+' MHz \u00B7 BW '+p.bwKhz+' kHz \u00B7 SF'+p.sf+' \u00B7 CR 4/'+p.cr+' \u00B7 channel hash 0x'+p.hash.toString(16).toUpperCase(); }
+function presetDetails(n){ const p=presets[Number($('sel'+n).value)]; if(p) $('pd'+n).textContent=p.freqMHz.toFixed(3)+' MHz · BW '+p.bwKhz+' kHz · SF'+p.sf+' · CR 4/'+p.cr+' · hash 0x'+p.hash.toString(16).toUpperCase(); }
 function applySettings(j){
-  const s=j.settings; if(!s) return;
-  if(s.presets && s.presets.length && !presets.length){ presets=s.presets;
-    [1,2].forEach(function(n){ const sel=$('sel'+n); presets.forEach(function(p){ const o=document.createElement('option'); o.value=p.id; o.textContent=p.name; sel.appendChild(o); }); sel.onchange=function(){ presetDetails(n); }; });
-  }
-  $('lockview').style.display=s.locked?'':'none';
-  $('setview').style.display=s.locked?'none':'';
-  $('msglock').style.display=s.locked?'':'none';
-  $('msgview').style.display=s.locked?'none':'';
-  $('uplock').style.display=s.locked?'':'none';
-  $('upview').style.display=s.locked?'none':'';
-  $('mplock').style.display=s.locked?'':'none';
-  $('mpview').style.display=s.locked?'none':'';
-  const ls=$('lockstate');
-  ls.textContent=s.locked?'LOCKED':'UNLOCKED';
-  ls.style.color=s.locked?'':'var(--lime)';
-  if(j.ota){ $('upinfo').textContent='rev '+(j.rev||'?')+' \u00B7 slot '+(j.ota.slot||'?'); $('revrow').style.display=j.ota.otherValid?'':'none'; } renderPartner(j);
-  $('msgAs').textContent='BROADCAST \u00B7 AS '+(s.longName?s.longName.toUpperCase():'!DC47B6D9');
-  const sig=[s.radio1.presetId,s.radio2.presetId,s.radio1.txPower,s.radio2.txPower,s.radio1.rxBoost,s.radio2.rxBoost,s.longName,s.shortName,JSON.stringify(s.mqtt||{})].join('|');
-  if(!s.locked && sig!==setSig && presets.length){ setSig=sig;
-    $('sel1').value=s.radio1.presetId; $('sel2').value=s.radio2.presetId;
-    knobSet(1,s.radio1.txPower); knobSet(2,s.radio2.txPower);
-    $('boost1').checked=!!s.radio1.rxBoost;     $('boost2').checked=!!s.radio2.rxBoost;
-    $('lname').value=s.longName||''; $('sname').value=s.shortName||'';
-    const mq=s.mqtt||{};
-    $('mqha').checked=!!mq.haOn; $('mqmon').checked=!!mq.meshOn; $('mqenc').checked=mq.meshEnc!==false; $('mqup').checked=!!mq.meshUp;
-    [['mqhost',mq.haHost],['mqport',mq.haPort||1883],['mquser',mq.haUser],['mqpass',''],['mqmhost',mq.meshHost],['mqmport',mq.meshPort||1883],['mqmuser',mq.meshUser],['mqmpass',''],['mqmroot',mq.meshRoot||'msh/US'],['mqmlat',mq.lat||''],['mqmlon',mq.lon||'']].forEach(function(p){ $(p[0]).value=p[1]||''; });
-    mqGate();
-    $('msglab1').textContent='Radio 1 \u2014 '+presets[s.radio1.presetId].name;
-    $('msglab2').textContent='Radio 2 \u2014 '+presets[s.radio2.presetId].name;
-    $('settitle1').textContent='Radio 1 \u2014 running '+presets[s.radio1.presetId].name;
-    $('settitle2').textContent='Radio 2 \u2014 running '+presets[s.radio2.presetId].name;
-    presetDetails(1); presetDetails(2);
-  }
+const s=j.settings; if(!s) return;
+if(s.presets && s.presets.length && !presets.length){ presets=s.presets;
+[1,2].forEach(function(n){ const sel=$('sel'+n); presets.forEach(function(p){ const o=document.createElement('option'); o.value=p.id; o.textContent=p.name; sel.appendChild(o); }); sel.onchange=function(){ presetDetails(n); }; });
+}
+$('lockview').style.display=s.locked?'':'none';
+$('setview').style.display=s.locked?'none':'';
+$('msglock').style.display=s.locked?'':'none';
+$('msgview').style.display=s.locked?'none':'';
+$('uplock').style.display=s.locked?'':'none';
+$('upview').style.display=s.locked?'none':'';
+$('mplock').style.display=s.locked?'':'none';
+$('mpview').style.display=s.locked?'none':'';
+const ls=$('lockstate');
+ls.textContent=s.locked?'LOCKED':'UNLOCKED';
+ls.style.color=s.locked?'':'var(--lime)';
+if(j.ota){ $('upinfo').textContent='rev '+(j.rev||'?')+' · slot '+(j.ota.slot||'?'); $('revrow').style.display=j.ota.otherValid?'':'none'; } renderPartner(j);
+$('msgAs').textContent='BROADCAST · AS '+(s.longName?s.longName.toUpperCase():'!DC47B6D9');
+const sig=[s.radio1.presetId,s.radio2.presetId,s.radio1.txPower,s.radio2.txPower,s.radio1.rxBoost,s.radio2.rxBoost,s.longName,s.shortName,JSON.stringify(s.mqtt||{})].join('|');
+if(!s.locked && sig!==setSig && presets.length){ setSig=sig;
+$('sel1').value=s.radio1.presetId; $('sel2').value=s.radio2.presetId;
+knobSet(1,s.radio1.txPower); knobSet(2,s.radio2.txPower);
+$('boost1').checked=!!s.radio1.rxBoost;     $('boost2').checked=!!s.radio2.rxBoost;
+$('lname').value=s.longName||''; $('sname').value=s.shortName||'';
+const mq=s.mqtt||{};
+$('mqha').checked=!!mq.haOn; $('mqmon').checked=!!mq.meshOn; $('mqenc').checked=mq.meshEnc!==false; $('mqup').checked=!!mq.meshUp;
+[['mqhost',mq.haHost],['mqport',mq.haPort||1883],['mquser',mq.haUser],['mqpass',''],['mqmhost',mq.meshHost],['mqmport',mq.meshPort||1883],['mqmuser',mq.meshUser],['mqmpass',''],['mqmroot',mq.meshRoot||'msh/US'],['mqmlat',mq.lat||''],['mqmlon',mq.lon||'']].forEach(function(p){ $(p[0]).value=p[1]||''; });
+mqGate();
+$('msglab1').textContent='Radio 1 — '+presets[s.radio1.presetId].name;
+$('msglab2').textContent='Radio 2 — '+presets[s.radio2.presetId].name;
+$('settitle1').textContent='Radio 1 — '+presets[s.radio1.presetId].name;
+$('settitle2').textContent='Radio 2 — '+presets[s.radio2.presetId].name;
+presetDetails(1); presetDetails(2);
+}
 }
 async function post(path,params){ const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams(params).toString()}); return r.json(); }
-$('unlockbtn').onclick=async function(){ const pin=$('pin').value.trim(); if(pin.length!==4){ $('lockmsg').textContent='Enter the 4-digit code.'; return; }
-  try{ const r=await post('/unlock',{pin:pin}); if(r.ok){ $('lockmsg').textContent=''; $('pin').value=''; stats(); } else $('lockmsg').textContent=r.error||'Wrong code.'; }catch(e){ $('lockmsg').textContent='Request failed.'; } };
+$('unlockbtn').onclick=async function(){ const pin=$('pin').value.trim(); if(pin.length!==4){ $('lockmsg').textContent='4-digit code needed.'; return; }
+try{ const r=await post('/unlock',{pin:pin}); if(r.ok){ $('lockmsg').textContent=''; $('pin').value=''; stats(); } else $('lockmsg').textContent=r.error||'Wrong code.'; }catch(e){ $('lockmsg').textContent='Failed.'; } };
 $('pin').addEventListener('keydown',function(e){ if(e.key==='Enter') $('unlockbtn').click(); });
 let chimeOn=false, actx=null, prevLines=null;
 function ding(){ if(!actx||!chimeOn) return; const t0=actx.currentTime;
-  [[1318.5,0],[1760,0.11]].forEach(function(n){ const o=actx.createOscillator(), g=actx.createGain();
-    o.type='sine'; o.frequency.value=n[0];
-    g.gain.setValueAtTime(0.0001,t0+n[1]); g.gain.exponentialRampToValueAtTime(0.22,t0+n[1]+0.02); g.gain.exponentialRampToValueAtTime(0.0001,t0+n[1]+0.34);
-    o.connect(g); g.connect(actx.destination); o.start(t0+n[1]); o.stop(t0+n[1]+0.4); }); }
+[[1318.5,0],[1760,0.11]].forEach(function(n){ const o=actx.createOscillator(), g=actx.createGain();
+o.type='sine'; o.frequency.value=n[0];
+g.gain.setValueAtTime(0.0001,t0+n[1]); g.gain.exponentialRampToValueAtTime(0.22,t0+n[1]+0.02); g.gain.exponentialRampToValueAtTime(0.0001,t0+n[1]+0.34);
+o.connect(g); g.connect(actx.destination); o.start(t0+n[1]); o.stop(t0+n[1]+0.4); }); }
 $('chimbtn').onclick=function(){ if(!actx){ try{ actx=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){} }
-  if(actx&&actx.state==='suspended') actx.resume();
-  chimeOn=!chimeOn; this.textContent=chimeOn?'CHIME: ON':'CHIME: OFF'; this.classList.toggle('lime',chimeOn);
-  if(chimeOn) ding(); };
+if(actx&&actx.state==='suspended') actx.resume();
+chimeOn=!chimeOn; this.textContent=chimeOn?'CHIME: ON':'CHIME: OFF'; this.classList.toggle('lime',chimeOn);
+if(chimeOn) ding(); };
 $('fwdBtn').onclick=async function(){ const fb=$('fwdBtn'); const turnOn=fb.className.indexOf('on')<0; fb.disabled=true;
-  try{ const r=await fetch('/fwd',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'state='+(turnOn?'on':'off')}); const j=await r.json(); if(j&&j.ok) stats(); }catch(e){}
-  fb.disabled=false; };
-async function doSend(){ const t=$('msgtxt').value.trim(); if(!t){ $('msgstatus').textContent='Type a message first.'; return; }
-  const tgt=document.querySelector('input[name="msgtgt"]:checked').value;
-  $('msgsend').disabled=true; $('msgstatus').textContent='Sending\u2026';
-  try{ const r=await post('/send',{text:t,target:tgt});
-    if(r.ok){ $('msgstatus').textContent='Sent \u2713 \u2014 watch the terminal.'; $('msgtxt').value=''; traffic(); }
-    else $('msgstatus').textContent=r.error||'Send failed.';
-  }catch(e){ $('msgstatus').textContent='Request failed.'; }
-  $('msgsend').disabled=false; }
+try{ const r=await fetch('/fwd',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'state='+(turnOn?'on':'off')}); const j=await r.json(); if(j&&j.ok) stats(); }catch(e){}
+fb.disabled=false; };
+async function doSend(){ const t=$('msgtxt').value.trim(); if(!t){ $('msgstatus').textContent='Type a message.'; return; }
+const tgt=document.querySelector('input[name="msgtgt"]:checked').value;
+$('msgsend').disabled=true; $('msgstatus').textContent='Sending…';
+try{ const r=await post('/send',{text:t,target:tgt});
+if(r.ok){ $('msgstatus').textContent='Sent ✓'; $('msgtxt').value=''; traffic(); }
+else $('msgstatus').textContent=r.error||'Send failed.';
+}catch(e){ $('msgstatus').textContent='Failed.'; }
+$('msgsend').disabled=false; }
 $('msgsend').onclick=doSend;
 $('msgtxt').addEventListener('keydown',function(e){ if(e.key==='Enter') doSend(); });
 $('lockbtn').onclick=async function(){ try{ await post('/lock',{}); setSig=''; stats(); }catch(e){} };
 function mqFields(el,rows){ el.innerHTML=rows.map(function(r){ return '<label class="flab">'+r[1]+'</label><input id="'+r[0]+'" type="'+(r[2]||'text')+'" maxlength="'+(r[3]||63)+'" class="pinbox msgin"'+(r[4]?' placeholder="'+r[4]+'"':'')+'>'; }).join(''); }
-mqFields($('mqhafields'),[['mqhost','Broker host'],['mqport','Port','text',5],['mquser','Username'],['mqpass','Password (blank = keep)','password']]);
-mqFields($('mqmfields'),[['mqmhost','Broker host'],['mqmport','Port','text',5],['mqmuser','Username'],['mqmpass','Password (blank = keep)','password'],['mqmroot','Root topic','text',31],['mqmlat','Latitude','text',12,'49.5955'],['mqmlon','Longitude','text',13,'-97.0271']]);
+mqFields($('mqhafields'),[['mqhost','Broker host'],['mqport','Port','text',5],['mquser','Username'],['mqpass','Password (blank=keep)','password']]);
+mqFields($('mqmfields'),[['mqmhost','Broker host'],['mqmport','Port','text',5],['mqmuser','Username'],['mqmpass','Password (blank=keep)','password'],['mqmroot','Root topic','text',31],['mqmlat','Latitude','text',12,'49.5955'],['mqmlon','Longitude','text',13,'-97.0271']]);
 function mqGate(){ $('mqhafields').style.opacity=$('mqha').checked?'':'0.45'; $('mqmfields').style.opacity=$('mqmon').checked?'':'0.45'; }
 $('mqha').onchange=mqGate; $('mqmon').onchange=mqGate;
 $('savebtn').onclick=async function(){ const np=$('newpin').value.trim();
-  if(np && np.length!==4){ $('savemsg').textContent='New code: 4 digits or blank.'; return; }
-  if($('sel1').value===$('sel2').value){ $('savemsg').textContent='Both radios cannot use the same preset.'; return; }
-  $('savemsg').textContent='Saving\u2026';
-  const pr={p1:$('sel1').value,p2:$('sel2').value,t1:knobVal[1],t2:knobVal[2],b1:$('boost1').checked?1:0,b2:$('boost2').checked?1:0,newpin:np,lname:$('lname').value.trim(),sname:$('sname').value.trim(),mqha:$('mqha').checked?1:0,mqmon:$('mqmon').checked?1:0,mqenc:$('mqenc').checked?1:0,mqup:$('mqup').checked?1:0};
-  ['mqhost','mqport','mquser','mqpass','mqmhost','mqmport','mqmuser','mqmpass','mqmroot','mqmlat','mqmlon'].forEach(function(id){ pr[id]=$(id).value.trim(); });
-  try{ const r=await post('/settings',pr);
-    if(r.ok){ $('savemsg').textContent='Saved - rebooting.'; setSig=''; }
-    else $('savemsg').textContent=r.error||'Save failed.';
-  }catch(e){ $('savemsg').textContent='Request failed.'; } };
+if(np && np.length!==4){ $('savemsg').textContent='New code: 4 digits/blank.'; return; }
+if($('sel1').value===$('sel2').value){ $('savemsg').textContent='Radios need different presets.'; return; }
+$('savemsg').textContent='Saving…';
+const pr={p1:$('sel1').value,p2:$('sel2').value,t1:knobVal[1],t2:knobVal[2],b1:$('boost1').checked?1:0,b2:$('boost2').checked?1:0,newpin:np,lname:$('lname').value.trim(),sname:$('sname').value.trim(),mqha:$('mqha').checked?1:0,mqmon:$('mqmon').checked?1:0,mqenc:$('mqenc').checked?1:0,mqup:$('mqup').checked?1:0};
+['mqhost','mqport','mquser','mqpass','mqmhost','mqmport','mqmuser','mqmpass','mqmroot','mqmlat','mqmlon'].forEach(function(id){ pr[id]=$(id).value.trim(); });
+try{ const r=await post('/settings',pr);
+if(r.ok){ $('savemsg').textContent='Saved - rebooting.'; setSig=''; }
+else $('savemsg').textContent=r.error||'Save failed.';
+}catch(e){ $('savemsg').textContent='Failed.'; } };
 knobWire(1); knobWire(2);
 let mpTimer=null;
 var mpAutoId=null;
 function verNewer(a,b){ const pa=a.split('.'), pb=b.split('.'); for(let i=0;i<4;i++){ const x=parseInt(pa[i]||'0'), y=parseInt(pb[i]||'0'); if(x!==y) return x>y; } return false; }
-async function loadToys(){ try{ const j=await (await fetch('/toys')).json(); renderToys(j); const dl=j.download||{}; if(mpAutoId && dl.state==='done' && dl.id===mpAutoId){ mpAutoId=null; $('mpmsg').textContent='Update installed - switching...'; doSwitch('mpmsg'); } else if(mpAutoId && dl.state==='error'){ mpAutoId=null; } }catch(e){} }
+async function loadToys(){ try{ const j=await (await fetch('/toys')).json(); renderToys(j); const dl=j.download||{}; if(mpAutoId && dl.state==='done' && dl.id===mpAutoId){ mpAutoId=null; $('mpmsg').textContent='Installed - switching...'; doSwitch('mpmsg'); } else if(mpAutoId && dl.state==='error'){ mpAutoId=null; } }catch(e){} }
 function renderToys(j){
-  const info=$('mpinfo'), box=$('mptoys'); if(!info||!box) return;
-  if(j.error) info.textContent='Catalog: '+j.error;
-  else if(j.fetched) info.textContent='Catalog from the MeshToys repo'+(j.updated?(' (updated '+j.updated+')'):'')+'. Downloads verify against the catalog and write straight into the idle app slot; boot the result with Switch to Image in the Firmware card.';
-  else info.textContent='No catalog cached - tap Refresh.';
-  const dl=j.download||{state:'idle'};
-  const busy=(dl.state==='start'||dl.state==='stream');
-  box.innerHTML='';
-  (j.toys||[]).forEach(function(t){
-    const d=document.createElement('div');
-    d.style.cssText='border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:8px';
-    const h=document.createElement('div');
-    const nm=document.createElement('b'); nm.textContent=t.name; h.appendChild(nm);
-    const vr=document.createElement('span'); vr.className='ex'; vr.textContent=' v'+t.version+' \u00B7 '+(t.size/1024).toFixed(0)+' KB'; h.appendChild(vr);
-    const st=document.createElement('span'); st.style.cssText='float:right;font-weight:700';
-    if(t.status==='running'){ st.textContent='Running now'; st.style.color='var(--lime)'; if(t.update) st.textContent='Running now \u00B7 update v'+t.version; }
-    else if(t.status==='installed'){ st.textContent='In the other slot (rev '+t.installedRev+')'+(t.update?' \u00B7 update v'+t.version:''); st.style.color='var(--cyan)'; }
-    else { st.textContent='Not installed'; st.style.color='var(--mut)'; }
-    h.appendChild(st); d.appendChild(h);
-    const ds=document.createElement('p'); ds.className='ex'; ds.textContent=t.desc; d.appendChild(ds);
-    const b=document.createElement('button'); b.className='btn'; b.textContent=(t.status==='running'&&t.update)?('Update to v'+t.version):((t.status==='installed'&&t.update)?'Download update':'Download');
-    b.disabled=busy;
-    b.onclick=function(){ if(t.status==='running'&&t.update) updToy(t.id); else dlToy(t.id); };
-    d.appendChild(b);
-    if(t.status==='installed'){ const lb=document.createElement('button'); lb.className='btn lime'; lb.textContent='Launch'; lb.style.marginLeft='8px'; lb.disabled=busy; lb.onclick=function(){ if(!confirm('Launch '+t.name+' v'+t.installedRev+'? Board reboots into it.')) return; withEscrow().then(function(ok){ if(!ok){ $('mpmsg').textContent='WiFi credentials needed.'; return; } $('mpmsg').textContent='Launching '+t.name+'...'; doSwitch('mpmsg'); }); }; d.appendChild(lb); }
-    box.appendChild(d);
-  });
-  const bw=$('mpbarwrap'), bar=$('mpbar');
-  if(busy){ bw.style.display=''; const pct=dl.total?Math.floor(100*dl.received/dl.total):0; bar.style.width=pct+'%'; $('mpmsg').textContent='Downloading '+(dl.id||'')+' \u2026 '+pct+'%'; if(!mpTimer) mpTimer=setInterval(loadToys,2000); }
-  else { bw.style.display='none'; if(mpTimer){ clearInterval(mpTimer); mpTimer=null; }
-    if(dl.state==='error') $('mpmsg').textContent='Download failed: '+(dl.error||'unknown');
-    else if(dl.state==='done') $('mpmsg').textContent='Installed - Switch boots it.'; }
+const info=$('mpinfo'), box=$('mptoys'); if(!info||!box) return;
+if(j.error) info.textContent='Catalog: '+j.error;
+else if(j.fetched) info.textContent='Catalog from MeshToys repo'+(j.updated?(' (updated '+j.updated+')'):'')+'. Downloads verify and write the idle slot; boot with Switch.';
+else info.textContent='No catalog - Refresh.';
+const dl=j.download||{state:'idle'};
+const busy=(dl.state==='start'||dl.state==='stream');
+box.innerHTML='';
+(j.toys||[]).forEach(function(t){
+const d=document.createElement('div');
+d.style.cssText='border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:8px';
+const h=document.createElement('div');
+const nm=document.createElement('b'); nm.textContent=t.name; h.appendChild(nm);
+const vr=document.createElement('span'); vr.className='ex'; vr.textContent=' v'+t.version+' · '+(t.size/1024).toFixed(0)+' KB'; h.appendChild(vr);
+const st=document.createElement('span'); st.style.cssText='float:right;font-weight:700';
+if(t.status==='running'){ st.textContent='Running'; st.style.color='var(--lime)'; if(t.update) st.textContent='Running · update v'+t.version; }
+else if(t.status==='installed'){ st.textContent='Other slot (rev '+t.installedRev+')'+(t.update?' · update v'+t.version:''); st.style.color='var(--cyan)'; }
+else { st.textContent='Not installed'; st.style.color='var(--mut)'; }
+h.appendChild(st); d.appendChild(h);
+const ds=document.createElement('p'); ds.className='ex'; ds.textContent=t.desc; d.appendChild(ds);
+const b=document.createElement('button'); b.className='btn'; b.textContent=(t.status==='running'&&t.update)?('Update to v'+t.version):((t.status==='installed'&&t.update)?'Download update':'Download');
+b.disabled=busy;
+b.onclick=function(){ if(t.status==='running'&&t.update) updToy(t.id); else dlToy(t.id); };
+d.appendChild(b);
+if(t.status==='installed'){ const lb=document.createElement('button'); lb.className='btn lime'; lb.textContent='Launch'; lb.style.marginLeft='8px'; lb.disabled=busy; lb.onclick=function(){ if(!confirm('Launch '+t.name+' v'+t.installedRev+'?')) return; withEscrow().then(function(ok){ if(!ok){ $('mpmsg').textContent='WiFi creds needed.'; return; } $('mpmsg').textContent='Launching '+t.name+'...'; doSwitch('mpmsg'); }); }; d.appendChild(lb); }
+box.appendChild(d);
+});
+const bw=$('mpbarwrap'), bar=$('mpbar');
+if(busy){ bw.style.display=''; const pct=dl.total?Math.floor(100*dl.received/dl.total):0; bar.style.width=pct+'%'; $('mpmsg').textContent='Downloading '+(dl.id||'')+' … '+pct+'%'; if(!mpTimer) mpTimer=setInterval(loadToys,2000); }
+else { bw.style.display='none'; if(mpTimer){ clearInterval(mpTimer); mpTimer=null; }
+if(dl.state==='error') $('mpmsg').textContent='Download failed: '+(dl.error||'unknown');
+else if(dl.state==='done') $('mpmsg').textContent='Installed - use Switch.'; }
 }
-async function dlToy(id){ $('mpmsg').textContent='Starting download\u2026'; try{ const r=await post('/toy-download',{id:id}); if(r.ok){ if(!mpTimer) mpTimer=setInterval(loadToys,2000); loadToys(); } else $('mpmsg').textContent=r.error||'Could not start the download.'; }catch(e){ $('mpmsg').textContent='Request failed.'; } }
-async function updToy(id){ if(!(await withEscrow())){ $('mpmsg').textContent='WiFi credentials needed.'; return; } mpAutoId=id; dlToy(id); }
-$('mprefresh').onclick=async function(){ $('mpmsg').textContent='Fetching catalog\u2026'; try{ const r=await post('/toys-refresh',{}); if(r.ok){ $('mpmsg').textContent='Catalog refreshed.'; loadToys(); } else $('mpmsg').textContent=r.error||'Refresh failed.'; }catch(e){ $('mpmsg').textContent='Request failed.'; } };
+async function dlToy(id){ $('mpmsg').textContent='Downloading…'; try{ const r=await post('/toy-download',{id:id}); if(r.ok){ if(!mpTimer) mpTimer=setInterval(loadToys,2000); loadToys(); } else $('mpmsg').textContent=r.error||'Start failed.'; }catch(e){ $('mpmsg').textContent='Failed.'; } }
+async function updToy(id){ if(!(await withEscrow())){ $('mpmsg').textContent='WiFi creds needed.'; return; } mpAutoId=id; dlToy(id); }
+$('mprefresh').onclick=async function(){ $('mpmsg').textContent='Fetching…'; try{ const r=await post('/toys-refresh',{}); if(r.ok){ $('mpmsg').textContent='Refreshed.'; loadToys(); } else $('mpmsg').textContent=r.error||'Refresh failed.'; }catch(e){ $('mpmsg').textContent='Failed.'; } };
 loadToys();
 stats(); traffic(); setInterval(stats,5000); setInterval(traffic,2500);
-// Noise floor history graphs (rev 0.8.0)
 let nfRange={1:24,2:24}, nfFull={1:[],2:[]}, nfFetched=0;
 function drawNf(n){
-  const cv=$('nfg'+n); if(!cv) return;
-  const dpr=window.devicePixelRatio||1;
-  const w=cv.clientWidth, h=cv.clientHeight;
-  if(!w) return;
-  if(cv.width!==Math.round(w*dpr)){ cv.width=Math.round(w*dpr); cv.height=Math.round(h*dpr); }
-  const g=cv.getContext('2d'); g.setTransform(dpr,0,0,dpr,0,0);
-  g.clearRect(0,0,w,h);
-  const full=nfFull[n]||[];
-  const data=full.slice(-nfRange[n]*60);
-  let lo=-125, hi=-55;
-  data.forEach(v=>{ if(v!==null&&v!==undefined){ if(v-4<lo)lo=v-4; if(v+4>hi)hi=v+4; } });
-  g.strokeStyle='rgba(143,163,200,.18)'; g.fillStyle='rgba(143,163,200,.8)';
-  g.font='9px sans-serif'; g.lineWidth=1;
-  [-70,-90,-110].forEach(t=>{ if(t>lo&&t<hi){ const y=h-(t-lo)/(hi-lo)*h; g.beginPath(); g.moveTo(0,y); g.lineTo(w,y); g.stroke(); g.fillText(t+'',3,y-2); } });
-  if(data.length<2){ g.fillText('collecting...',8,14); return; }
-  const col = n===1 ? '#A9D92B' : '#2BB7C6';
-  g.beginPath();
-  let started=false;
-  data.forEach((v,i)=>{ if(v===null||v===undefined){ started=false; return; } const x=i/(data.length-1)*w, y=h-(v-lo)/(hi-lo)*h; if(!started){ g.moveTo(x,y); started=true; } else g.lineTo(x,y); });
-  g.strokeStyle=col; g.lineWidth=1.4; g.stroke();
+const cv=$('nfg'+n); if(!cv) return;
+const dpr=window.devicePixelRatio||1;
+const w=cv.clientWidth, h=cv.clientHeight;
+if(!w) return;
+if(cv.width!==Math.round(w*dpr)){ cv.width=Math.round(w*dpr); cv.height=Math.round(h*dpr); }
+const g=cv.getContext('2d'); g.setTransform(dpr,0,0,dpr,0,0);
+g.clearRect(0,0,w,h);
+const full=nfFull[n]||[];
+const data=full.slice(-nfRange[n]*60);
+let lo=-125, hi=-55;
+data.forEach(v=>{ if(v!==null&&v!==undefined){ if(v-4<lo)lo=v-4; if(v+4>hi)hi=v+4; } });
+g.strokeStyle='rgba(143,163,200,.18)'; g.fillStyle='rgba(143,163,200,.8)';
+g.font='9px sans-serif'; g.lineWidth=1;
+[-70,-90,-110].forEach(t=>{ if(t>lo&&t<hi){ const y=h-(t-lo)/(hi-lo)*h; g.beginPath(); g.moveTo(0,y); g.lineTo(w,y); g.stroke(); g.fillText(t+'',3,y-2); } });
+if(data.length<2){ g.fillText('collecting',8,14); return; }
+const col = n===1 ? '#A9D92B' : '#2BB7C6';
+g.beginPath();
+let started=false;
+data.forEach((v,i)=>{ if(v===null||v===undefined){ started=false; return; } const x=i/(data.length-1)*w, y=h-(v-lo)/(hi-lo)*h; if(!started){ g.moveTo(x,y); started=true; } else g.lineTo(x,y); });
+g.strokeStyle=col; g.lineWidth=1.4; g.stroke();
 }
 function fetchNoise(){
-  const need=Math.max(nfRange[1],nfRange[2])*60;
-  fetch('/noise?n='+need).then(r=>r.json()).then(j=>{
-    nfFull={1:j.r1||[],2:j.r2||[]}; nfFetched=need;
-    drawNf(1); drawNf(2);
-  }).catch(()=>{});
+const need=Math.max(nfRange[1],nfRange[2])*60;
+fetch('/noise?n='+need).then(r=>r.json()).then(j=>{
+nfFull={1:j.r1||[],2:j.r2||[]}; nfFetched=need;
+drawNf(1); drawNf(2);
+}).catch(()=>{});
 }
 [1,2].forEach(n=>{
-  const box=$('nfbtns'+n); if(!box) return;
-  box.querySelectorAll('button').forEach(b=>{
-    b.onclick=()=>{ nfRange[n]=parseInt(b.dataset.h,10);
-      box.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));
-      if(nfRange[n]*60>nfFetched) fetchNoise(); else drawNf(n); };
-  });
+const box=$('nfbtns'+n); if(!box) return;
+box.querySelectorAll('button').forEach(b=>{
+b.onclick=()=>{ nfRange[n]=parseInt(b.dataset.h,10);
+box.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));
+if(nfRange[n]*60>nfFetched) fetchNoise(); else drawNf(n); };
+});
 });
 fetchNoise();
 setInterval(fetchNoise,30000);
 window.addEventListener('resize',()=>{ drawNf(1); drawNf(2); });
-// Firmware update (rev 0.9.0)
-
 var PARTNER_NAME="MeshCore";
 var mpEscrow=false;
-async function withEscrow(){ if(mpEscrow) return true; var sd=prompt('WiFi SSID for the other firmware:'); if(!sd) return false; var pw=prompt('WiFi password for '+sd+':')||''; try{ const r=await post('/escrow',{ssid:sd,pass:pw}); if(r.ok){ mpEscrow=true; return true; } }catch(e){} return false; }
+async function withEscrow(){ if(mpEscrow) return true; var sd=prompt('WiFi SSID for other firmware:'); if(!sd) return false; var pw=prompt('WiFi password for '+sd+':')||''; try{ const r=await post('/escrow',{ssid:sd,pass:pw}); if(r.ok){ mpEscrow=true; return true; } }catch(e){} return false; }
 function renderPartner(j){
-  var p=j.partner||{}; var txt;
-  if(p.slotPartner) txt=PARTNER_NAME+" rev "+p.slotRev+" is in the other slot \u2014 switching is just a boot flip.";
-  else if(p.slotValid) txt="The other slot holds a valid firmware (an older build with no marker) \u2014 switching will boot it.";
-  else txt="Nothing bootable in the other slot yet.";
-  var si=$("swinfo"); if(si) si.textContent=txt;
-  var sb=$("swbtn"); if(sb){ sb.textContent="Switch to Image"; sb.disabled=!(p.slotPartner||p.slotValid); }
-  mpEscrow=!!j.escrow;
+var p=j.partner||{}; var txt;
+if(p.slotPartner) txt=PARTNER_NAME+" rev "+p.slotRev+" in other slot — switch is a boot flip.";
+else if(p.slotValid) txt="Other slot: valid firmware (older, no marker) — switch boots it.";
+else txt="Nothing bootable in other slot.";
+var si=$("swinfo"); if(si) si.textContent=txt;
+var sb=$("swbtn"); if(sb){ sb.textContent="Switch"; sb.disabled=!(p.slotPartner||p.slotValid); }
+mpEscrow=!!j.escrow;
 }
 function sigNow(cb){ fetch("/json").then(function(r){ return r.json(); }).then(function(j){ cb(j?((j.toy||j.station||"")+"/"+(j.rev||"")):"", j?(j.uptimeSec||0):-1); }).catch(function(){ cb("",-1); }); }
 function verdict(el,sig0,up0){
-  var t0=Date.now(), down=false, tries=0;
-  var iv=setInterval(function(){
-    tries++;
-    fetch("/json").then(function(r){ return r.json(); }).then(function(j){
-      var sig=(j.toy||j.station||"")+"/"+(j.rev||""), el2=Math.round((Date.now()-t0)/1000);
-      if(sig!==sig0 || (up0>=0 && j.uptimeSec<up0) || (down && j.uptimeSec<el2+20)){
-        clearInterval(iv);
-        var nm=(j.station||j.toy||"the other firmware")+" rev "+(j.rev||"?"), cd=3;
-        $(el).textContent="Switched \u2014 now running "+nm+". Reloading in "+cd+"\u2026";
-        var iv2=setInterval(function(){ cd--; if(cd<=0){ clearInterval(iv2); location.reload(); } else $(el).textContent="Switched \u2014 now running "+nm+". Reloading in "+cd+"\u2026"; },1000);
-      }
-      else if(tries>=12){ clearInterval(iv); $(el).textContent="Still on this firmware \u2014 the switch did not take. Try again."; }
-    }).catch(function(){ down=true; if(tries>=16){ clearInterval(iv); $(el).textContent="The device did not come back \u2014 check it on the serial console."; } });
-  },1500);
+var t0=Date.now(), down=false, tries=0;
+var iv=setInterval(function(){
+tries++;
+fetch("/json").then(function(r){ return r.json(); }).then(function(j){
+var sig=(j.toy||j.station||"")+"/"+(j.rev||""), el2=Math.round((Date.now()-t0)/1000);
+if(sig!==sig0 || (up0>=0 && j.uptimeSec<up0) || (down && j.uptimeSec<el2+20)){
+clearInterval(iv);
+var nm=(j.station||j.toy||"the other firmware")+" rev "+(j.rev||"?"), cd=3;
+$(el).textContent="Switched — "+nm+". Reloading in "+cd+"…";
+var iv2=setInterval(function(){ cd--; if(cd<=0){ clearInterval(iv2); location.reload(); } else $(el).textContent="Switched — "+nm+". Reloading in "+cd+"…"; },1000);
+}
+else if(tries>=12){ clearInterval(iv); $(el).textContent="Still on this firmware — switch failed. Retry."; }
+}).catch(function(){ down=true; if(tries>=16){ clearInterval(iv); $(el).textContent="Device did not come back — check serial."; } });
+},1500);
 }
 function doSwitch(el){
-  $(el).textContent="Switching...";
-  sigNow(function(sig0,up0){
-    fetch("/switch",{method:"POST"}).then(function(r){ return r.text().then(function(t){ return {st:r.status,t:t}; }); }).catch(function(){ return {st:0,t:""}; }).then(function(res){
-      if(res.st===403){ $(el).textContent="Switch refused - settings are locked. Unlock first."; return; }
-      if(res.st>=400){ var m="Switch failed (HTTP "+res.st+")."; try{ m=JSON.parse(res.t).error||m; }catch(e){} $(el).textContent=m; return; }
-      $(el).textContent="Switch sent - waiting for the device to come back...";
-      verdict(el,sig0,up0);
-    });
-  });
+$(el).textContent="Switching...";
+sigNow(function(sig0,up0){
+fetch("/switch",{method:"POST"}).then(function(r){ return r.text().then(function(t){ return {st:r.status,t:t}; }); }).catch(function(){ return {st:0,t:""}; }).then(function(res){
+if(res.st===403){ $(el).textContent="Switch refused - locked. Unlock first."; return; }
+if(res.st>=400){ var m="Switch failed (HTTP "+res.st+")."; try{ m=JSON.parse(res.t).error||m; }catch(e){} $(el).textContent=m; return; }
+$(el).textContent="Switch sent - waiting...";
+verdict(el,sig0,up0);
+});
+});
 }
 $("swbtn").onclick=function(){
-  if(!confirm("Switch to the image in the other slot? It reboots into the other firmware; this one stays in its slot as the way back.")) return;
-  withEscrow().then(function(ok){
-    if(!ok){ $("swmsg").textContent="WiFi credentials are needed so the other firmware can come back online."; return; }
-    doSwitch("swmsg");
-  });
+if(!confirm("Switch to other slot? This firmware stays as the way back.")) return;
+withEscrow().then(function(ok){
+if(!ok){ $("swmsg").textContent="WiFi creds needed so other firmware can return online."; return; }
+doSwitch("swmsg");
+});
 };
-
-
 $('upbtn').onclick=function(){
-  const f=$('upfile').files[0];
-  if(!f){ $('upmsg').textContent='Choose .bin first.'; return; }
-  if(!/-app\.bin$/.test(f.name) && !confirm('Not an -app.bin name. Upload anyway?')) return;
-  const fd=new FormData(); fd.append('firmware',f,f.name);
-  const xhr=new XMLHttpRequest();
-  xhr.open('POST','/update');
-  $('upbarwrap').style.display=''; $('upbtn').disabled=true; $('upmsg').textContent='Uploading...';
-  xhr.upload.onprogress=function(e){ if(e.lengthComputable){ $('upbar').style.width=Math.round(e.loaded/e.total*100)+'%'; } };
-  xhr.onload=function(){
-    $('upbtn').disabled=false;
-    if(xhr.status===200){ $('upmsg').textContent='Verified - rebooting, ~15 s.'; $('upbar').style.width='100%'; }
-    else { let m='Update failed ('+xhr.status+').'; try{ m+=' '+JSON.parse(xhr.responseText).error; }catch(_){} $('upmsg').textContent=m; }
-  };
-  xhr.onerror=function(){ $('upbtn').disabled=false; $('upmsg').textContent='Upload interrupted.'; };
-  xhr.send(fd);
+const f=$('upfile').files[0];
+if(!f){ $('upmsg').textContent='Choose .bin.'; return; }
+if(!/-app\.bin$/.test(f.name) && !confirm('Not -app.bin. Upload anyway?')) return;
+const fd=new FormData(); fd.append('firmware',f,f.name);
+const xhr=new XMLHttpRequest();
+xhr.open('POST','/update');
+$('upbarwrap').style.display=''; $('upbtn').disabled=true; $('upmsg').textContent='Uploading...';
+xhr.upload.onprogress=function(e){ if(e.lengthComputable){ $('upbar').style.width=Math.round(e.loaded/e.total*100)+'%'; } };
+xhr.onload=function(){
+$('upbtn').disabled=false;
+if(xhr.status===200){ $('upmsg').textContent='Verified - rebooting.'; $('upbar').style.width='100%'; }
+else { let m='Update failed ('+xhr.status+').'; try{ m+=' '+JSON.parse(xhr.responseText).error; }catch(_){} $('upmsg').textContent=m; }
+};
+xhr.onerror=function(){ $('upbtn').disabled=false; $('upmsg').textContent='Upload interrupted.'; };
+xhr.send(fd);
 };
 $("revbtn").onclick=function(){
-  if(!confirm("Reboot into the firmware in the other slot?")) return;
-  $("revmsg").textContent="Switching slots\u2026";
-  sigNow(function(sig0,up0){
-    fetch("/revert",{method:"POST"}).then(function(r){ return r.text().then(function(t){ return {st:r.status,t:t}; }); }).catch(function(){ return {st:0,t:""}; }).then(function(res){
-      if(res.st>=400){ var m="Revert failed (HTTP "+res.st+")."; try{ m=JSON.parse(res.t).error||m; }catch(e){} $("revmsg").textContent=m; return; }
-      $("revmsg").textContent="Switch sent \u2014 waiting for the device to come back\u2026";
-      verdict("revmsg",sig0,up0);
-    });
-  });
+if(!confirm("Reboot into other slot?")) return;
+$("revmsg").textContent="Switching slots…";
+sigNow(function(sig0,up0){
+fetch("/revert",{method:"POST"}).then(function(r){ return r.text().then(function(t){ return {st:r.status,t:t}; }); }).catch(function(){ return {st:0,t:""}; }).then(function(res){
+if(res.st>=400){ var m="Revert failed (HTTP "+res.st+")."; try{ m=JSON.parse(res.t).error||m; }catch(e){} $("revmsg").textContent=m; return; }
+$("revmsg").textContent="Switch sent — waiting…";
+verdict("revmsg",sig0,up0);
+});
+});
 };
-
-
-// Resizable terminal: drag the bar under it (rev 0.8.0)
 (function(){
-  const term=$('term'), grip=$('termgrip');
-  if(!term||!grip) return;
-  const saved=parseInt(localStorage.getItem('termh')||'',10);
-  if(saved>=140&&saved<=900) term.style.height=saved+'px';
-  let drag=null;
-  grip.addEventListener('pointerdown',e=>{ drag={y:e.clientY,h:term.offsetHeight}; try{ grip.setPointerCapture(e.pointerId); }catch(_){} e.preventDefault(); });
-  grip.addEventListener('pointermove',e=>{ if(!drag) return; let nh=drag.h+(e.clientY-drag.y); nh=Math.max(140,Math.min(900,nh)); term.style.height=nh+'px'; });
-  grip.addEventListener('pointerup',()=>{ if(!drag) return; drag=null; localStorage.setItem('termh',String(term.offsetHeight)); });
+const term=$('term'), grip=$('termgrip');
+if(!term||!grip) return;
+const saved=parseInt(localStorage.getItem('termh')||'',10);
+if(saved>=140&&saved<=900) term.style.height=saved+'px';
+let drag=null;
+grip.addEventListener('pointerdown',e=>{ drag={y:e.clientY,h:term.offsetHeight}; try{ grip.setPointerCapture(e.pointerId); }catch(_){} e.preventDefault(); });
+grip.addEventListener('pointermove',e=>{ if(!drag) return; let nh=drag.h+(e.clientY-drag.y); nh=Math.max(140,Math.min(900,nh)); term.style.height=nh+'px'; });
+grip.addEventListener('pointerup',()=>{ if(!drag) return; drag=null; localStorage.setItem('termh',String(term.offsetHeight)); });
 })();
-
 </script>
 </body></html>
 )MPAGE";
@@ -2787,15 +2499,15 @@ static void wifiService()
       MDNS.begin("meshtoy");
       webRunning = true;
       escrowMirrorOnce();
-      Serial.print(F("WiFi connected — dashboard at http://"));
+      Serial.print(F("WiFi: http://"));
       Serial.print(WiFi.localIP());
-      Serial.println(F("/ (or http://multipass.local/)"));
+      Serial.println(F("/"));
     }
     webServer.handleClient();
   } else {
     webRunning = false;
     if (millis() - lastWifiTryMs > 30000) {
-      Serial.println(F("WiFi reconnecting..."));
+      Serial.println(F("WiFi reconnecting"));
       WiFi.disconnect();
       WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
       lastWifiTryMs = millis();
@@ -3108,7 +2820,7 @@ static void handleSwitch()
     return;
   }
   webServer.send(400, "application/json",
-                 "{\"error\":\"no partner firmware in the other slot\"}");
+                 "{\"error\":\"no partner firmware in other slot\"}");
 }
 
 
@@ -3276,7 +2988,7 @@ static bool parseManifest()
   gManifestError = "";
   File f = SPIFFS.open(MANIFEST_FILE, "r");
   if (!f) {
-    gManifestError = "no catalog cached yet - Refresh needs internet";
+    gManifestError = "no catalog - Refresh needs internet";
     return false;
   }
   String s = f.readString();
@@ -3286,7 +2998,7 @@ static bool parseManifest()
     return false;
   }
   if (s.indexOf(kProfileName) < 0) {
-    gManifestError = "catalog targets a different partition profile";
+    gManifestError = "catalog: wrong partition profile";
     return false;
   }
   gManifestUpdated = jsonStr(s, "updated");
@@ -3319,7 +3031,7 @@ static bool parseManifest()
     if (t.id.length() && t.url.length() && t.marker.length()) gToyCount++;
     i = close + 1;
   }
-  if (!gToyCount) gManifestError = "catalog parsed but lists no usable toys";
+  if (!gToyCount) gManifestError = "catalog lists no usable toys";
   return gToyCount > 0;
 }
 
@@ -3401,21 +3113,21 @@ static void handleFlashUploadData()
     gUpWalk = ImgWalk();
     gUpActive = false;
     if (!settingsAuthed()) {
-      gUpError = "locked - unlock Settings on the main page first";
+      gUpError = "locked - unlock Settings first";
       return;
     }
     if (gDlState == DL_START || gDlState == DL_STREAM) {
-      gUpError = "a marketplace download is running";
+      gUpError = "marketplace download running";
       return;
     }
     const esp_partition_t *other = otherAppPartition();
     const esp_partition_t *upd = esp_ota_get_next_update_partition(nullptr);
     if (!other || !upd || upd != other) {
-      gUpError = "no idle slot available";
+      gUpError = "no idle slot";
       return;
     }
     if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
-      gUpError = "cannot start the slot write";
+      gUpError = "cannot start slot write";
       return;
     }
     gUpActive = true;
@@ -3432,7 +3144,7 @@ static void handleFlashUploadData()
     }
     gUpWalk.feed(up.buf, up.currentSize);
     if (gUpWalk.bad) {
-      flashAbort("image structure check failed");
+      flashAbort("image structure invalid");
       return;
     }
     if (Update.write(up.buf, up.currentSize) != up.currentSize) {
@@ -3444,7 +3156,7 @@ static void handleFlashUploadData()
     if (!gUpActive) return;
     gUpActive = false;
     if (!gUpWalk.valid(gUpReceived)) {
-      flashAbort("image structure check failed");
+      flashAbort("image structure invalid");
       return;
     }
     if (!Update.end(true)) {
@@ -3479,7 +3191,7 @@ static void handleFlashPage()
     String h = flashPageHead();
     h += "<section class=\"c\"><h2 style=\"margin-top:0\">Locked</h2>"
          "<p>Unlock Settings on the <a href=\"/\">main page</a> "
-         "first.</p></section></div></body></html>";
+         "</p></section></div></body></html>";
     webServer.send(403, "text/html", h);
     return;
   }
@@ -3487,15 +3199,15 @@ static void handleFlashPage()
   String slot = other ? String(other->label) : String("?");
   String kb = other ? String(other->size / 1024) : String("0");
   String h = flashPageHead();
-  h += "<section class=\"c\"><h2 style=\"margin-top:0\">Manual flash (back door)</h2>"
-       "<p>This writes the chosen file <b>directly into the idle app slot (" +
+  h += "<section class=\"c\"><h2 style=\"margin-top:0\">Manual flash</h2>"
+       "<p>Writes the file <b>directly into the idle slot (" +
        slot + ", " + kb +
-       " KB)</b>, bypassing marketplace checks. Running firmware "
-       "untouched; boot it with Switch on the "
+       " KB)</b>, bypassing marketplace checks. "
+       "Boot it with Switch on the "
        "<a href=\"/\">main page</a>.</p>"
        "<form method=\"POST\" action=\"/flash-upload\" enctype=\"multipart/form-data\">"
        "<p><input type=\"file\" name=\"firmware\" accept=\".bin\"></p>"
-       "<p><button class=\"btn\" type=\"submit\">Upload &amp; write idle slot</button></p>"
+       "<p><button class=\"btn\" type=\"submit\">Upload &amp; write</button></p>"
        "</form></section></div></body></html>";
   webServer.send(200, "text/html", h);
 }
@@ -3512,12 +3224,12 @@ static void handleFlashUploadDone()
   if (gUpOk) {
     h += "<section class=\"c\"><h2 style=\"margin-top:0\">Written to " + slot +
          "</h2><p>" + String(gUpReceived) +
-         " bytes written to the idle slot and structure-checked. Boot it with "
+         " bytes written to the idle slot, structure-checked. Boot with "
          "Switch on the <a href=\"/\">main page</a>.</p></section>";
   } else {
     h += "<section class=\"c\"><h2 style=\"margin-top:0\">Flash failed</h2><p>" +
          jsonEscape(gUpError.length() ? gUpError : String("no file received")) +
-         ". The running firmware is untouched.</p>"
+         ". Running firmware untouched.</p>"
          "<p><a href=\"/flash\">Try again</a></p></section>";
   }
   h += "</div></body></html>";
@@ -3565,7 +3277,7 @@ static void dlFinish()
   restoreBootToRunning();  // Update.end() armed the new slot; Switch decides
   const esp_partition_t *other = otherAppPartition();
   String rev;
-  if (!partitionImageOk(other, gDlToy->size)) why = "image structure check failed";
+  if (!partitionImageOk(other, gDlToy->size)) why = "image structure invalid";
   else if (!scanPartitionFor(other, gDlToy->marker + " rev:", rev) ||
            rev != gDlToy->version)
     why = "identity marker mismatch";
@@ -3618,13 +3330,13 @@ static void dlService()
     if (!other || !upd || upd != other || gDlToy->size > other->size) {
       gDlHttp.end();
       gDlState = DL_ERROR;
-      gDlError = "no idle slot for the install";
+      gDlError = "no idle slot";
       return;
     }
     if (!Update.begin(gDlToy->size, U_FLASH)) {
       gDlHttp.end();
       gDlState = DL_ERROR;
-      gDlError = "cannot start the slot write";
+      gDlError = "cannot start slot write";
       return;
     }
     mbedtls_sha256_init(&gDlSha);
@@ -3716,7 +3428,7 @@ static void handleToysRefresh()
     return;
   }
   if (gDlState == DL_START || gDlState == DL_STREAM) {
-    webServer.send(409, "application/json", "{\"error\":\"a download is running\"}");
+    webServer.send(409, "application/json", "{\"error\":\"download running\"}");
     return;
   }
   WiFiClientSecure sec;
@@ -3731,14 +3443,14 @@ static void handleToysRefresh()
   if (code != 200) {
     http.end();
     webServer.send(502, "application/json",
-                   "{\"error\":\"catalog fetch failed, HTTP " + String(code) + "\"}");
+                   "{\"error\":\"catalog fetch HTTP " + String(code) + "\"}");
     return;
   }
   String body = http.getString();
   http.end();
   File f = SPIFFS.open("/toys.tmp", "w");
   if (!f) {
-    webServer.send(500, "application/json", "{\"error\":\"cannot cache the catalog\"}");
+    webServer.send(500, "application/json", "{\"error\":\"cannot cache catalog\"}");
     return;
   }
   f.print(body);
@@ -3763,7 +3475,7 @@ static void handleToyDownload()
   }
   if (gToyCount < 0) parseManifest();
   if (gDlState == DL_START || gDlState == DL_STREAM) {
-    webServer.send(409, "application/json", "{\"error\":\"a download is already running\"}");
+    webServer.send(409, "application/json", "{\"error\":\"download already running\"}");
     return;
   }
   String id = webServer.arg("id");
@@ -3833,12 +3545,12 @@ static void handleRevert()
   const esp_partition_t *part = otherAppPartition();
   if (!part || !otherSlotValid()) {
     webServer.send(400, "application/json",
-                   "{\"error\":\"no firmware in the other slot\"}");
+                   "{\"error\":\"no firmware in other slot\"}");
     return;
   }
   if (esp_ota_set_boot_partition(part) != ESP_OK) {
     webServer.send(500, "application/json",
-                   "{\"error\":\"could not switch boot slot\"}");
+                   "{\"error\":\"switch boot slot failed\"}");
     return;
   }
   webServer.send(200, "application/json", "{\"ok\":true}");
@@ -4150,7 +3862,7 @@ static void mqttConnect()
   mqttPublishState();
   Serial.print(F("MQTT: connected to "));
   Serial.print(mqttHost);
-  Serial.println(F(" — discovery + state published"));
+  Serial.println(F(" (discovery)"));
 }
 
 static void mqttService()
@@ -4437,7 +4149,7 @@ static void meshMqttConnect()
     ok = meshMqtt.connect(cid, statTopic.c_str(), 0, true,
                           "offline");
   if (!ok) {
-    Serial.print(F("Mesh MQTT connect failed, rc="));
+    Serial.print(F("Mesh MQTT failed, rc="));
     Serial.println(meshMqtt.state());
     return;
   }
@@ -4479,8 +4191,7 @@ static void mqttPromptStart()
   mqttPrompt = 1;
   mqttLineBuf = "";
   Serial.println();
-  Serial.println(F("MQTT broker setup (for Home Assistant). "
-                   "Blank host disables MQTT."));
+  Serial.println(F("MQTT setup (HA). Blank host disables."));
   Serial.print(F("Current: "));
   if (mqttHost.length()) {
     Serial.print(mqttHost);
@@ -4545,18 +4256,81 @@ static bool mqttPromptChar(char ch)
     mqtt.disconnect();
   mqttUp = false;
   mqttNextTryMs = 0;
-  Serial.println(mqttHost.length() ? F("MQTT settings saved — connecting.")
+  Serial.println(mqttHost.length() ? F("MQTT settings saved.")
                                    : F("MQTT disabled."));
   return true;
+}
+
+// Rev 0.12.7: shared WiFi scan (serial 'w' pick-list + Improv RPC
+// 0x04). Deduped by SSID (strongest kept), strongest first, max 15.
+struct ScanNet { char ssid[33]; int8_t rssi; bool auth; };
+static ScanNet scanNets[15];
+static uint8_t scanCount = 0;
+static uint8_t wifiScan()
+{
+  scanCount = 0;
+  WiFi.mode(WIFI_STA);
+  int n = WiFi.scanNetworks();
+  for (int i = 0; i < n; i++) {
+    String ss = WiFi.SSID(i);
+    if (!ss.length()) continue;
+    int8_t r = (int8_t)WiFi.RSSI(i);
+    bool a = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
+    int at = -1, weak = 0;
+    for (int j = 0; j < scanCount; j++) {
+      if (ss == scanNets[j].ssid) at = j;
+      if (scanNets[j].rssi < scanNets[weak].rssi) weak = j;
+    }
+    if (at >= 0) {
+      if (r > scanNets[at].rssi) { scanNets[at].rssi = r; scanNets[at].auth = a; }
+      continue;
+    }
+    if (scanCount < 15) at = scanCount++;
+    else if (r > scanNets[weak].rssi) at = weak;
+    else continue;
+    ss.toCharArray(scanNets[at].ssid, sizeof(scanNets[at].ssid));
+    scanNets[at].rssi = r;
+    scanNets[at].auth = a;
+  }
+  WiFi.scanDelete();
+  for (int i = 0; i < scanCount; i++)
+    for (int j = i + 1; j < scanCount; j++)
+      if (scanNets[j].rssi > scanNets[i].rssi) {
+        ScanNet t = scanNets[i]; scanNets[i] = scanNets[j]; scanNets[j] = t;
+      }
+  // Scanning drops any live link; restore it (e.g. prompt cancelled).
+  if (wifiSsid.length() && WiFi.status() != WL_CONNECTED) wifiBegin();
+  return scanCount;
+}
+
+// Persist wifiSsid/wifiPass to NVS + meshtoy escrow (as 'w' always has).
+static void wifiPersist()
+{
+  prefs.begin("multipass", false);
+  prefs.putString("wssid", wifiSsid);
+  prefs.putString("wpass", wifiPass);
+  prefs.end();
+  escrowWrite(wifiSsid, wifiPass);
 }
 
 static void wifiPromptStart()
 {
   wifiPrompt = 1;
   wifiLineBuf = "";
-  Serial.println(F("Set WiFi credentials (stored in NVS; used only "
-                   "for the dashboard)."));
-  Serial.print(F("SSID: "));
+  Serial.println(F("Scanning WiFi (blank=cancel)..."));
+  wifiScan();
+  for (int i = 0; i < scanCount; i++) {
+    Serial.print(i + 1);
+    Serial.print(F(") "));
+    Serial.print(scanNets[i].ssid);
+    Serial.print(' ');
+    Serial.print(scanNets[i].rssi);
+    Serial.print(F(" dBm "));
+    Serial.println(scanNets[i].auth ? F("secured") : F("open"));
+  }
+  if (!scanCount) Serial.println(F("None found."));
+  // Keep the "SSID: " token: tools/multipass_setup.py waits for it.
+  Serial.print(scanCount ? F("Pick # or SSID: ") : F("SSID: "));
 }
 
 // Returns true when the character was consumed by the prompt.
@@ -4572,29 +4346,228 @@ static bool wifiPromptChar(char ch)
       Serial.print('*');
     return true;
   }
+  Serial.println();
   if (wifiPrompt == 1) {
-    wifiNewSsid = wifiLineBuf;
+    if (!wifiLineBuf.length()) {
+      wifiPrompt = 0;
+      Serial.println(F("Cancelled."));
+      return true;
+    }
+    bool num = true;
+    for (unsigned i = 0; i < wifiLineBuf.length(); i++)
+      if (!isDigit(wifiLineBuf[i])) num = false;
+    int pick = num ? wifiLineBuf.toInt() : 0;
+    wifiNewSsid = (pick >= 1 && pick <= scanCount)
+                      ? scanNets[pick - 1].ssid : wifiLineBuf;
     wifiLineBuf = "";
     wifiPrompt = 2;
-    Serial.println();
     Serial.print(F("Password: "));
     return true;
   }
-  Serial.println();
   wifiPrompt = 0;
-  prefs.begin("multipass", false);
-  prefs.putString("wssid", wifiNewSsid);
-  prefs.putString("wpass", wifiLineBuf);
-  prefs.end();
   wifiSsid = wifiNewSsid;
   wifiPass = wifiLineBuf;
   wifiLineBuf = "";
-  escrowWrite(wifiSsid, wifiPass);
+  wifiPersist();
   Serial.print(F("Saved. Connecting to "));
   Serial.println(wifiSsid);
   WiFi.disconnect();
   wifiBegin();
   return true;
+}
+
+
+// ---- Improv Wi-Fi serial provisioning (rev 0.12.7) -------------------
+// Hand-rolled improv-wifi.com/serial: IMPROV + ver 1 + type + len +
+// data + checksum (sum & 0xFF). RPCs 0x01 wifi settings, 0x02 state,
+// 0x03 device info, 0x04 scan; anything else -> error 0x02. Creds are
+// saved (NVS + escrow) only after a successful connect; a failed
+// attempt restores the previous creds. Passwords are never logged.
+static const char kImprovHdr[] = "IMPROV";
+static uint8_t improvState = 2;  // 2 ready, 3 provisioning, 4 provisioned
+static uint8_t improvRxState = 0, improvRxType = 0, improvRxLen = 0;
+static uint16_t improvRxAt = 0;
+static uint8_t improvRx[128], improvOut[160];
+static uint8_t improvOutLen = 0;
+static uint32_t improvRxMs = 0, improvDeadline = 0;
+static bool improvPending = false;
+static String improvOldSsid, improvOldPass;
+
+static void improvSend(uint8_t type, const uint8_t *d, uint8_t len)
+{
+  uint8_t hdr[3] = {1, type, len};
+  uint8_t sum = 1 + type + len;
+  for (int i = 0; i < 6; i++) sum += (uint8_t)kImprovHdr[i];
+  for (int i = 0; i < len; i++) sum += d[i];
+  Serial.write((const uint8_t *)kImprovHdr, 6);
+  Serial.write(hdr, 3);
+  if (len) Serial.write(d, len);
+  Serial.write(sum);
+}
+static void improvSend1(uint8_t type, uint8_t v) { improvSend(type, &v, 1); }
+static void improvSetState(uint8_t v)
+{
+  improvState = v;
+  improvSend1(1, v);
+}
+static void improvResultBegin(uint8_t cmd)
+{
+  improvOut[0] = cmd;
+  improvOutLen = 2;
+}
+static void improvAddStr(const char *str)
+{
+  uint8_t l = (uint8_t)strlen(str);
+  improvOut[improvOutLen++] = l;
+  memcpy(improvOut + improvOutLen, str, l);
+  improvOutLen += l;
+}
+static void improvResultSend()
+{
+  improvOut[1] = improvOutLen - 2;
+  improvSend(4, improvOut, improvOutLen);
+}
+static void improvUrlResult(uint8_t cmd)
+{
+  improvResultBegin(cmd);
+  if (WiFi.status() == WL_CONNECTED) {
+    String u = "http://" + WiFi.localIP().toString() + "/";
+    improvAddStr(u.c_str());
+  }
+  improvResultSend();
+}
+
+static void improvRpc()
+{
+  if (improvRxLen >= 1) improvSend1(2, 0);  // error none first, any RPC
+  if (improvRxLen < 2) { improvSend1(2, 1); return; }
+  uint8_t cmd = improvRx[0];
+  if (improvRx[1] != improvRxLen - 2) { improvSend1(2, 1); return; }
+  if (cmd == 1) {
+    uint8_t sl = improvRxLen > 2 ? improvRx[2] : 0;
+    uint8_t pl = (sl && 3 + sl < improvRxLen) ? improvRx[3 + sl] : 0xFF;
+    if (sl < 1 || sl > 32 || pl > 63 || 4 + sl + pl != improvRxLen) {
+      improvSend1(2, 1);
+      return;
+    }
+    if (!improvPending) {  // keep the true restore point on a retry
+      improvOldSsid = wifiSsid;
+      improvOldPass = wifiPass;
+    }
+    wifiSsid = String((const char *)improvRx + 3, sl);
+    wifiPass = String((const char *)improvRx + 4 + sl, pl);
+    improvPending = true;
+    improvDeadline = millis() + 30000;
+    improvSetState(3);
+    WiFi.disconnect();
+    wifiBegin();
+  } else if (cmd == 2) {
+    improvSend1(1, improvState);
+    if (improvState == 4) improvUrlResult(2);
+  } else if (cmd == 3) {
+    improvResultBegin(3);
+    improvAddStr("Multipass Relay Station (Meshtastic)");  // = manifest name
+    improvAddStr(FW_REV);
+    improvAddStr("ESP32-PICO-D4");
+    improvAddStr(stationLongName.c_str());
+    improvResultSend();
+  } else if (cmd == 4) {
+    wifiScan();
+    for (int i = 0; i < scanCount; i++) {
+      char rb[5];
+      snprintf(rb, sizeof(rb), "%d", scanNets[i].rssi);
+      improvResultBegin(4);
+      improvAddStr(scanNets[i].ssid);
+      improvAddStr(rb);
+      improvAddStr(scanNets[i].auth ? "YES" : "NO");
+      improvResultSend();
+    }
+    improvResultBegin(4);  // final result: 0 strings
+    improvResultSend();
+  } else {
+    improvSend1(2, 2);
+  }
+}
+
+// Feed one RX byte; true = consumed by Improv. Header matching only
+// runs while no 'w'/'m' prompt is open, and a mismatching byte falls
+// through to the normal command switch, so the console is unaffected.
+static bool improvChar(char ch)
+{
+  uint8_t c = (uint8_t)ch;
+  if (improvRxState == 0) {
+    if (wifiPrompt || mqttPrompt) return false;
+    if (c == (uint8_t)kImprovHdr[improvRxAt]) {
+      improvRxMs = millis();
+      if (++improvRxAt == 6) { improvRxState = 1; improvRxAt = 0; }
+      return true;
+    }
+    improvRxAt = (c == 'I') ? 1 : 0;
+    if (improvRxAt) improvRxMs = millis();
+    return improvRxAt != 0;
+  }
+  improvRxMs = millis();
+  if (improvRxState == 1) {  // version
+    if (c != 1) { improvRxState = 0; improvSend1(2, 1); }
+    else improvRxState = 2;
+  } else if (improvRxState == 2) {  // type
+    improvRxType = c;
+    improvRxState = 3;
+  } else if (improvRxState == 3) {  // length
+    improvRxLen = c;
+    improvRxAt = 0;
+    improvRxState = c > sizeof(improvRx) ? 6 : (c ? 4 : 5);
+    if (improvRxState == 6) improvRxAt = c + 1;  // discard data + checksum
+  } else if (improvRxState == 4) {  // data
+    improvRx[improvRxAt++] = c;
+    if (improvRxAt == improvRxLen) improvRxState = 5;
+  } else if (improvRxState == 6) {  // oversize packet: swallow it
+    if (--improvRxAt == 0) { improvRxState = 0; improvSend1(2, 1); }
+  } else {  // checksum
+    uint8_t sum = 1 + improvRxType + improvRxLen;
+    for (int i = 0; i < 6; i++) sum += (uint8_t)kImprovHdr[i];
+    for (int i = 0; i < improvRxLen; i++) sum += improvRx[i];
+    improvRxState = 0;
+    improvRxAt = 0;
+    if (sum != c || improvRxType != 3) improvSend1(2, 1);
+    else improvRpc();
+    memset(improvRx, 0, sizeof(improvRx));  // held the password
+  }
+  return true;
+}
+
+static void improvService()
+{
+  if ((improvRxState || improvRxAt) && millis() - improvRxMs > 3000) {
+    improvRxState = 0;  // truncated packet: give the console back
+    improvRxAt = 0;
+  }
+  if (improvPending) {
+    // 2 s grace: re-provisioning while online must not "succeed" on
+    // the old link before the disconnect lands.
+    if (WiFi.status() == WL_CONNECTED &&
+        (int32_t)(millis() - (improvDeadline - 28000)) >= 0) {
+      improvPending = false;
+      improvOldSsid = "";
+      improvOldPass = "";
+      wifiPersist();  // NVS + meshtoy escrow, only once it works
+      improvSetState(4);
+      improvUrlResult(1);
+    } else if ((int32_t)(millis() - improvDeadline) >= 0) {
+      improvPending = false;
+      wifiSsid = improvOldSsid;
+      wifiPass = improvOldPass;
+      improvOldSsid = "";
+      improvOldPass = "";
+      WiFi.disconnect();
+      if (wifiSsid.length()) wifiBegin();
+      improvSend1(2, 3);  // unable to connect
+      improvSetState(2);
+    }
+  } else if (improvState == 2 && wifiSsid.length() &&
+             WiFi.status() == WL_CONNECTED) {
+    improvState = 4;  // e.g. 'w' creds, or restored creds reconnected
+  }
 }
 
 // Handle one flagged reception. May queue Stage D transmissions;
@@ -4619,7 +4592,7 @@ static void handleRx(LR1121 &radio, const SideConfig &cfg, Counters &cnt,
     cnt.crcFail++;
     colStart(kColWarn);
     Serial.print(side);
-    Serial.print(F(" CRC mismatch (packet heard, CRC failed)"));
+    Serial.print(F(" CRC mismatch"));
     colEnd();
     Serial.println();
   } else if (state != RADIOLIB_ERR_NONE) {
@@ -4738,12 +4711,12 @@ void setup()
   Serial.begin(115200);
   Serial.println(kProtoMarker);
   if (SPIFFS.begin(true))
-    Serial.println(F("SPIFFS mounted - partner firmware store ready"));
+    Serial.println(F("SPIFFS mounted - partner store ready"));
   else
-    Serial.println(F("SPIFFS mount FAILED - partner store unavailable"));
+    Serial.println(F("SPIFFS mount FAILED"));
   delay(500);
   Serial.println();
-  Serial.println(F("=== MultipassRelayStation — Stage E: bridge + WiFi dashboard — rev " FW_REV " ==="));
+  Serial.println(F("=== Multipass Relay Station rev " FW_REV " ==="));
   randomSeed((uint32_t)(ESP.getEfuseMac() & 0xFFFFFFFFULL));
 
   loadSettings();
@@ -4767,9 +4740,9 @@ void setup()
     Serial.println(cfg.rxBoost ? F("on") : F("off"));
   }
   if (kSideLF.presetId == PRESET_LF && kSideLF.hash != 0x08)
-    Serial.println(F("WARNING: LongFast hash is not the verified 0x08."));
+    Serial.println(F("WARNING: LongFast hash != 0x08"));
   if (kSideLT.presetId == PRESET_LT && kSideLT.hash != 0x76)
-    Serial.println(F("WARNING: LongTurbo hash is not the verified 0x76."));
+    Serial.println(F("WARNING: LongTurbo hash != 0x76"));
 
   pinMode(SW1_TX, OUTPUT);
   pinMode(SW1_RX, OUTPUT);
@@ -4786,8 +4759,7 @@ void setup()
   bool ok1 = beginRadio(radio1, kSideLF, lbl1);
   bool ok2 = beginRadio(radio2, kSideLT, lbl2);
   if (!ok1 || !ok2) {
-    Serial.println(F("HALT: a radio failed to init. Note the code above, "
-                     "power-cycle, and report back."));
+    Serial.println(F("HALT: radio init failed. Power-cycle."));
     while (true) {
       delay(1000);
     }
@@ -4801,8 +4773,7 @@ void setup()
   led.clear();
   led.show();
   ledQueueEvent(led.Color(255, 255, 255), 1);  // boot: LED alive
-  Serial.println(F("LED: 1 blink = Radio 1, 2 blinks = Radio 2; "
-                   "green = RX, red = TX."));
+  Serial.println(F("LED: green=RX red=TX, blinks=radio#"));
 
   // Default: BOTH radios (Stage B). '1' / '2' narrow to one side.
   if (listen1)
@@ -4810,9 +4781,7 @@ void setup()
   if (listen2)
     startRx(radio2, femRx2, "R2");
 
-  Serial.println(F("Listening on BOTH radios. 1/2 listen-only, "
-                   "s stats, c clear seen, h help, r forwarding, "
-                   "a ANSI colour."));
+  Serial.println(F("Listening: BOTH radios. h=help"));
   prefs.begin("multipass", true);
   wifiSsid = prefs.getString("wssid", "");
   wifiPass = prefs.getString("wpass", "");
@@ -4823,9 +4792,10 @@ void setup()
     Serial.println(wifiSsid);
     wifiBegin();
   } else {
-    Serial.println(F("WiFi: not configured — press w to set the "
-                     "dashboard credentials."));
+    Serial.println(F("WiFi: not configured — press w"));
   }
+  improvState = wifiSsid.length() ? 4 : 2;
+  improvSend1(1, improvState);  // Improv boot state packet
   lastStatsMs = millis();
 }
 
@@ -4835,7 +4805,9 @@ void loop()
   dlService();
   if (Serial.available()) {
     char c = (char)Serial.read();
-    if (mqttPromptChar(c)) {
+    if (improvChar(c)) {
+      // consumed by Improv provisioning
+    } else if (mqttPromptChar(c)) {
       // consumed by the MQTT broker prompt
     } else if (wifiPromptChar(c)) {
       // consumed by the WiFi credential prompt
@@ -4866,15 +4838,14 @@ void loop()
       flag2 = false;
       startRx(radio1, femRx1, "R1");
       startRx(radio2, femRx2, "R2");
-      Serial.println(F("Now listening: BOTH radios"));
+      Serial.println(F("Now listening: BOTH"));
       break;
     case 's':
       printStats();
       break;
     case 'c':
       seenClear();
-      Serial.println(F("seen-table cleared — next sighting of any "
-                       "packet counts as NEW"));
+      Serial.println(F("seen-table cleared"));
       break;
     case 'a':
       colorOn = !colorOn;
@@ -4886,7 +4857,7 @@ void loop()
       if (!forwardOn)
         clearQueue();
       Serial.print(F("Forwarding "));
-      Serial.println(forwardOn ? F("ON") : F("OFF (Stage B behaviour)"));
+      Serial.println(forwardOn ? F("ON") : F("OFF"));
       break;
     case 'm':
       mqttPromptStart();
@@ -4900,8 +4871,7 @@ void loop()
       prefs.end();
       settingsPin = "1234";
       sessionToken[0] = 0;
-      Serial.println(F("Web settings code reset to 1234; "
-                       "web sessions locked."));
+      Serial.println(F("Settings code reset to 1234; locked."));
       break;
     case 'h':
       printHelp();
@@ -4922,11 +4892,12 @@ void loop()
 
   ledService();
   serviceTxQueue();
+  improvService();
   wifiService();
   mqttService();
   meshMqttService();
   if (rebootDueMs && (int32_t)(millis() - rebootDueMs) >= 0) {
-    Serial.println(F("Rebooting to apply new settings..."));
+    Serial.println(F("Rebooting..."));
     Serial.flush();
     ESP.restart();
   }
