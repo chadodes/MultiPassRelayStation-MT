@@ -7,6 +7,7 @@ logical mesh. By default it bridges the **LongFast** public channel
 (908.750 MHz, US), but each radio can run any of the 16 Meshtastic
 modem presets.
 
+<!-- TODO screenshot refresh: demo.gif predates 0.12.8 (marketplace / TX UI / MQTT settings not shown) -->
 ![Multipass Relay Station dashboard — unlocking the settings](docs/images/demo.gif)
 
 ## How it works
@@ -31,8 +32,9 @@ modem presets.
 
 ## The dashboard
 
-The station serves a live web dashboard on the LAN (stats are open;
-controls sit behind a 4-digit code):
+The station serves a live web dashboard on the LAN at
+**http://meshtoy.local** (mDNS + DHCP hostname `meshtoy`; stats are
+open, controls sit behind a 4-digit code):
 
 - **Per-radio cards** — received / transmitted / bridged / new /
   duplicate counters, noise floor, channel utilisation, last packet
@@ -48,16 +50,42 @@ controls sit behind a 4-digit code):
   channels ~20 s after boot and hourly, under a name you choose.
 - **Settings (code-protected)** — per-radio preset dropdowns (all
   16 Meshtastic presets, with frequency / BW / SF / CR and channel
-  hash shown), TX-power "gain knobs" (−9 to +22 dBm), RX boosted
-  gain toggles, a live Forwarding ON/OFF switch, and the station
-  name fields. Saved to NVS; radio changes apply on reboot.
+  hash shown), per-radio TX-power controls (−9 to +22 dBm) in the
+  dashboard TX UI, RX boosted gain toggles, a live Forwarding
+  ON/OFF switch, and the station name fields. Saved to NVS; radio
+  changes apply on reboot. On serial-adapter power keep TX at
+  11 dBm or lower; 22 dBm needs a real 5 V supply.
+- **MeshToys marketplace** — this station is a MeshToys base: from
+  the dashboard it browses the [MeshToys](https://github.com/chadodes/MeshToys)
+  catalog, downloads a toy firmware, verifies it (size, SHA-256,
+  identity marker, image structure), installs it into the idle app
+  slot, and can switch/launch it — and switch back, fully offline
+  once installed. Wi-Fi credentials are kept in the shared MeshToys
+  credential escrow, so the incoming firmware adopts them instead
+  of booting stranded.
+- **Dual MQTT** — two MQTT feeds at once: a public-map uplink
+  (MapReport, so the station can appear on public Meshtastic maps)
+  and a Home Assistant feed via MQTT discovery (health/traffic
+  stats, Last-Will availability — setup in
+  [docs/home-assistant.md](docs/home-assistant.md)).
 
+<!-- TODO screenshot refresh: dashboard-traffic.png predates 0.12.8 -->
 ![Live traffic — a two-way conversation across the bridge](docs/images/dashboard-traffic.png)
 
 *The station introduces itself, takes a "Hello Mesh" out on both
 channels, and the replies come back across the bridge.*
 
+<!-- TODO screenshot refresh: settings.png predates 0.12.8 (TX UI / MQTT / marketplace not shown) -->
 ![Settings unlocked — presets, gain knobs, and the forwarding switch](docs/images/settings.png)
+
+<!-- TODO screenshot: docs/images/marketplace.png — MeshToys marketplace / catalog card -->
+![MeshToys marketplace](docs/images/marketplace.png)
+
+<!-- TODO screenshot refresh: ha-dashboard.png predates 0.12.8 -->
+![Home Assistant dashboard](docs/images/ha-dashboard.png)
+
+<!-- TODO screenshot: docs/images/mqtt-settings.png — dual MQTT (public map + Home Assistant) settings -->
+![MQTT settings](docs/images/mqtt-settings.png)
 
 ## Hardware notes
 
@@ -78,8 +106,15 @@ channels, and the replies come back across the bridge.*
   SPI timeouts during development.
 - **Flashing** is over the 4-pin 3.3 V TTL UART (no USB on the
   board): hold BOOT while powering up, then flash the factory image
-  at `0x0` with esptool at 460800 baud. WiFi credentials are set
-  over serial after flashing (key `w`) — they are never compiled in.
+  at `0x0` with esptool at 460800 baud — or use the web flasher,
+  which also provisions Wi-Fi over **Improv**. Credentials are never
+  compiled in.
+- **Wi-Fi setup** — Improv (web flasher) or serial `w`
+  scan-and-pick: the station scans, you pick the network and enter
+  the password, and credentials are saved only after a successful
+  connect — a wrong password restores the previous network and
+  saves nothing. Saved credentials are mirrored into the MeshToys
+  escrow for the other toys.
 
 Serial console keys: `1` / `2` / `b` listen on Radio 1 / Radio 2 /
 both · `s` stats · `r` forwarding on/off · `a` ANSI colour ·
@@ -87,13 +122,17 @@ both · `s` stats · `r` forwarding on/off · `a` ANSI colour ·
 
 ## Firmware
 
-Current release: **rev 0.9.1** — OTA firmware updates proven both directions 2026-12-05; app0 = 0.9.1, app1 = 0.9.0 fallback — see
-[Releases](https://github.com/chadodes/MultiPassRelayStation-MT/releases)
-for the factory bins (plus an archive release with every earlier
-stage build). Each stage of the build is a self-contained
-PlatformIO project in its own folder (`stage-a-sniffer/` …
-`stage-e-settings/`, the current firmware), with its own README.
-`SPEC.md` carries the full design and the stage-by-stage build log.
+Current release: **v0.12.8** — a MeshToys base station (see the
+marketplace note above); the catalog entry is in
+[MeshToys](https://github.com/chadodes/MeshToys) (`toys.json`).
+App image `multipass-stage-e-v0.12.8-app.bin`, 1,299,936 B,
+SHA-256 `8e5adbc79bc3019c66780f7379a03339a4b2192ab5124b8191e36bf031e4831e`.
+See [Releases](https://github.com/chadodes/MultiPassRelayStation-MT/releases)
+for factory and app bins. Each stage of the build is a
+self-contained PlatformIO project in its own folder
+(`stage-a-sniffer/` … `stage-e-settings/`, the current firmware),
+with its own README. `SPEC.md` carries the full design and the
+stage-by-stage build log.
 
 **Building:** PlatformIO with the pioarduino platform (55.03.312),
 RadioLib 7.8.1, and Adafruit NeoPixel. The vendored `lib/` copies
@@ -101,41 +140,26 @@ used for the offline builds aren't committed — a fresh clone
 resolves RadioLib via `lib_deps`; pin 7.8.1 for an exact match with
 the shipped builds.
 
-## Roadmap
-
-- **Home Assistant via MQTT** — ✅ built in rev 0.7.0: the station
-  publishes its health and traffic stats (counters, noise floor,
-  utilisation, forwarding state, uptime, last decoded message) to
-  Home Assistant via MQTT discovery, with Last-Will availability
-  so a dead station goes unavailable in HA within seconds — the
-  hook for a silence alert. Setup guide:
-  [docs/home-assistant.md](docs/home-assistant.md). Still open
-  from SPEC.md §8: originated telemetry beacons.
-
 ## If you like this project, you may also like my other projects
 
-- **[Meshtastic for the T-LoRa Dual](https://github.com/chadodes/tlora-dual-meshtastic)** —
-  a Meshtastic firmware variant for the same board (the first for a
-  classic-ESP32 + LR1121 variant): boot-time radio select between
-  the indoor and outdoor antennas, full Meshtastic app support.
-  Flash it from your browser with the
-  [web flasher](https://chadodes.github.io/tlora-dual-meshtastic/).
-- **[MeshCore for the T-LoRa Dual](https://github.com/chadodes/lilygo-dual-mesh)** —
+- **[Multipass Relay Station (MeshCore)](https://github.com/chadodes/MultiPassRelayStation-MC)** —
+  the MeshCore sibling station: dual-radio profile bridge with the
+  same dashboard, marketplace, and protocol switcher.
+- **[MeshToys](https://github.com/chadodes/MeshToys)** — the
+  firmware marketplace/catalog this station installs toys from
+  (companion, repeater + companion, and scanner toys included).
+- **[Meshtastic for the T-LoRa Dual](https://github.com/chadodes/TLoRa-Dual-Meshtastic)** —
+  a Meshtastic firmware variant for the same board: boot-time radio
+  select between the indoor and outdoor antennas, full Meshtastic
+  app support. Flash it from your browser with the
+  [web flasher](https://chadodes.github.io/TLoRa-Dual-Meshtastic/).
+- **[MeshCore for the T-LoRa Dual](https://github.com/chadodes/TLoRa-Dual-MeshCore)** —
   a MeshCore port for the same hardware: companion and repeater
   firmware that use both radios, with Wi-Fi and Bluetooth
-  transports. Browser flashing at the
-  [web flasher](https://chadodes.github.io/lilygo-dual-mesh/).
-## Firmware revisions and bin naming (decided 2026-12-02)
-
-Release bins are named `multipass-stage-<x>-v<rev>.bin` and the same
-revision prints in the firmware's boot banner. The minor number is
-the stage: A = 0.1, B = 0.2, C = 0.3, D = 0.4, E = 0.5; **1.0.0** is
-the complete bridge. The patch number bumps for every build handed
-over within a stage (0.2.0 = first Stage B build, 0.2.1 = + LED
-feedback and serial colour, …). Named bins live in their stage's
-project folder, next to the source.
+  transports, plus the MeshToys companion and repeater + companion
+  toys. Browser flashing at the
+  [web flasher](https://chadodes.github.io/TLoRa-Dual-MeshCore/).
 
 ---
 
 Designed by Chad Ringström, 2026 · Niverville, Manitoba
-
