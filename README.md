@@ -10,6 +10,8 @@ modem presets.
 <!-- TODO screenshot refresh: demo.gif predates 0.12.8 (marketplace / TX UI / MQTT settings not shown) -->
 ![Multipass Relay Station dashboard — unlocking the settings](docs/images/demo.gif)
 
+![Dashboard header — forwarding on, heap and seen counters](docs/images/dashboard-header.png)
+
 ## How it works
 
 - **Packet-level forwarding.** The bridge never decrypts to forward.
@@ -78,14 +80,14 @@ channels, and the replies come back across the bridge.*
 <!-- TODO screenshot refresh: settings.png predates 0.12.8 (TX UI / MQTT / marketplace not shown) -->
 ![Settings unlocked — presets, gain knobs, and the forwarding switch](docs/images/settings.png)
 
-<!-- TODO screenshot: docs/images/marketplace.png — MeshToys marketplace / catalog card -->
 ![MeshToys marketplace](docs/images/marketplace.png)
 
 <!-- TODO screenshot refresh: ha-dashboard.png predates 0.12.8 -->
 ![Home Assistant dashboard](docs/images/ha-dashboard.png)
 
-<!-- TODO screenshot: docs/images/mqtt-settings.png — dual MQTT (public map + Home Assistant) settings -->
 ![MQTT settings](docs/images/mqtt-settings.png)
+
+![Messaging card — broadcast on both radios or one](docs/images/messaging.png)
 
 ## Hardware notes
 
